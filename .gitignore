@@ -1,0 +1,17 @@
+# Build & distribution outputs
+build/
+dist/
+*.class
+*.apk
+*.dex
+*.idsig
+
+# Keystores & local secret config
+*.keystore
+*.jks
+keystore.local.ps1
+
+# Agent / IDE metadata
+.agents/
+.vscode/
+.idea/
