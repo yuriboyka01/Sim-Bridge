@@ -287,6 +287,11 @@ input:focus, textarea:focus, select:focus { border-color: rgba(99,102,241,0.7); 
   margin-left: 18px;
 }
 .sms-item.in { margin-right: 12px; }
+.sms-thread { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
+.sms-thread strong { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.sms-address { font: inherit; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+button.sms-address { padding: 0; border: 0; background: transparent; text-align: left; text-decoration: underline; }
+.sms-body { font-size: 13px; color: #B4BED4; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .sms-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; gap: 8px; }
 .sms-status { font-size: 10px; font-weight: 700; color: var(--muted); }
 .sms-status.sent { color: #34D399; }

@@ -5,16 +5,15 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.ContactsContract;
-import com.nisanth.simbridge.core.ContactNormalizer;
-import java.util.concurrent.ConcurrentHashMap;
+import android.util.LruCache;
 
 /**
  * Thread-safe contact name resolver backed by ContactsContract.PhoneLookup.
- * Results are cached by normalized number.
+ * Results are cached by the exact provider lookup argument.
  */
 public class ContactResolver {
 
-    private static final ConcurrentHashMap<String, String> cache = new ConcurrentHashMap<>();
+    private static final LruCache<String, String> cache = new LruCache<>(256);
 
     /**
      * Returns the display name for the given phone number, or null if not found
@@ -26,12 +25,10 @@ public class ContactResolver {
                 != ctx.checkSelfPermission(android.Manifest.permission.READ_CONTACTS)) {
             return null;
         }
-        String key = ContactNormalizer.normalize(rawNumber);
+        String key = rawNumber;
         // Check cache
-        if (cache.containsKey(key)) {
-            String v = cache.get(key);
-            return (v != null && v.isEmpty()) ? null : v;
-        }
+        String cached = cache.get(key);
+        if (cached != null) return cached.isEmpty() ? null : cached;
         // Query
         String name = queryContact(ctx.getContentResolver(), rawNumber);
         cache.put(key, name == null ? "" : name);
@@ -39,7 +36,7 @@ public class ContactResolver {
     }
 
     /** Invalidate the entire cache (call on ContentObserver change). */
-    public static void invalidate() { cache.clear(); }
+    public static void invalidate() { cache.evictAll(); }
 
     private static String queryContact(ContentResolver cr, String number) {
         Uri uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI,

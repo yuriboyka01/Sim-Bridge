@@ -378,8 +378,8 @@ if (Should-RunTier "1") {
     $xmlTree = (& $Aapt2 dump xmltree $ApkPath --file AndroidManifest.xml 2>&1) -join "`n"
     $apkList = (& $Aapt2 list $ApkPath 2>&1) -join "`n"
 
-    Invoke-Test "T1" "T1-F2.1-01" "APK manifest declares versionCode=4 and versionName=3.1.0" {
-        Assert-True ($badging -match "versionCode='4'" -and $badging -match "versionName='3\.1\.0'") "Expected versionCode='4' and versionName='3.1.0'"
+    Invoke-Test "T1" "T1-F2.1-01" "APK manifest declares versionCode=5 and versionName=3.1.1" {
+        Assert-True ($badging -match "versionCode='5'" -and $badging -match "versionName='3\.1\.1'") "Expected versionCode='5' and versionName='3.1.1'"
     }
     Invoke-Test "T1" "T1-F2.1-02" "APK manifest declares BT, Camera, FGS connectedDevice, and Battery Opt permissions" {
         foreach ($perm in @("BLUETOOTH_CONNECT", "BLUETOOTH_SCAN", "CAMERA", "FOREGROUND_SERVICE_CONNECTED_DEVICE", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")) {

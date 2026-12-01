@@ -53,36 +53,11 @@ public class CallActionReceiver extends BroadcastReceiver {
         final PendingResult pr = goAsync();
         new Thread(() -> {
             boolean ok = false;
-            HttpURLConnection conn = null;
             try {
-                String ip     = BridgeStore.getGatewayIp(context);
-                String secret = BridgeStore.getPairingSecret(context);
-                if (!ip.isEmpty() && !secret.isEmpty()) {
-                    long     tsMs  = System.currentTimeMillis();
-                    String   nonce = UUID.randomUUID().toString();
-                    String   body  = "{}";
-                    String   sig   = HmacAuth.sign(secret, "POST", path, tsMs, nonce,
-                            body.getBytes(StandardCharsets.UTF_8));
-
-                    URL url = new URL("http://" + ip + ":" + GatewayService.HTTP_PORT + path);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("POST");
-                    conn.setConnectTimeout(2500);
-                    conn.setReadTimeout(2500);
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Content-Type",    "application/json");
-                    conn.setRequestProperty("X-Bridge-Ts",    String.valueOf(tsMs));
-                    conn.setRequestProperty("X-Bridge-Nonce", nonce);
-                    conn.setRequestProperty("X-Bridge-Sig",   sig);
-                    try (OutputStream os = conn.getOutputStream()) {
-                        os.write(body.getBytes(StandardCharsets.UTF_8));
-                    }
-                    ok = conn.getResponseCode() == 200;
-                }
-            } catch (Exception ignored) {
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
+                String response = GatewayRpc.call(context, "POST", path, "{}", BridgeStore.getGatewayIp(context),
+                        BridgeStore.getPairingSecret(context));
+                ok = new org.json.JSONObject(response).optBoolean("ok");
+            } catch (Exception ignored) {}
             final String msg = ok ? label : "Could not reach " + BridgeStore.getGatewayAlias(context);
             new Handler(Looper.getMainLooper()).post(() ->
                     Toast.makeText(context.getApplicationContext(), msg, Toast.LENGTH_SHORT).show());

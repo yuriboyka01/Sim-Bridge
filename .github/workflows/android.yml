@@ -1,0 +1,111 @@
+name: Android build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      release_tag: ${{ steps.version.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Read Android version
+        id: version
+        env:
+          RELEASE_BUILD: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          if ($env:RELEASE_BUILD -ne 'true') { return }
+          [xml]$manifest = Get-Content -Raw ./AndroidManifest.xml
+          $version = $manifest.DocumentElement.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid Android release version: $version" }
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $tag) {
+            throw "Git tag must match Android version $tag."
+          }
+          "release_tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Install Android SDK packages
+        run: |
+          $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+          & $sdkManager 'platforms;android-36' 'build-tools;36.1.0'
+          if ($LASTEXITCODE -ne 0) { throw "Android SDK package installation failed." }
+      - name: Test messaging UI
+        run: node --test tests/e2e/messages.test.mjs
+      - name: Build CI APK
+        if: steps.version.outputs.release_tag == ''
+        env:
+          SIMBRIDGE_KS_PASS: ci-build-only
+        run: ./build.ps1 -RunTests -Keystore (Join-Path $env:RUNNER_TEMP 'simbridge-ci.keystore')
+      - name: Build signed release APK
+        if: steps.version.outputs.release_tag != ''
+        env:
+          SIMBRIDGE_KS_BASE64: ${{ secrets.SIMBRIDGE_KS_BASE64 }}
+          SIMBRIDGE_KS_PASS: ${{ secrets.SIMBRIDGE_KS_PASS }}
+        run: |
+          if (!$env:SIMBRIDGE_KS_BASE64 -or !$env:SIMBRIDGE_KS_PASS) {
+            throw "Configure the SIMBRIDGE_KS_BASE64 and SIMBRIDGE_KS_PASS Actions secrets before publishing."
+          }
+          $keystore = Join-Path $env:RUNNER_TEMP 'simbridge-release.keystore'
+          try {
+            [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:SIMBRIDGE_KS_BASE64))
+            Remove-Item Env:SIMBRIDGE_KS_BASE64
+            ./build.ps1 -RunTests -Keystore $keystore -RequireExistingKeystore
+            $hash = (Get-FileHash ./dist/SimBridge.apk -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  SimBridge.apk`n" | Set-Content ./dist/SimBridge.apk.sha256 -Encoding ascii -NoNewline
+          } finally {
+            Remove-Item -LiteralPath $keystore -Force -ErrorAction SilentlyContinue
+          }
+      - name: Upload signed release files
+        if: steps.version.outputs.release_tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: simbridge-release
+          path: |
+            dist/SimBridge.apk
+            dist/SimBridge.apk.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: simbridge-release-${{ needs.build.outputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: simbridge-release
+      - name: Publish APK on GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        run: |
+          sha256sum --check SimBridge.apk.sha256
+          tag_options=(--target "$GITHUB_SHA")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag_options=(--verify-tag)
+          fi
+          gh release create "$RELEASE_TAG" SimBridge.apk SimBridge.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" "${tag_options[@]}" \
+            --title "SimBridge $RELEASE_TAG" --generate-notes

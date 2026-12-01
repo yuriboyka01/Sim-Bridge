@@ -9,7 +9,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
-import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -37,7 +36,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Future;
 import com.nisanth.simbridge.core.HmacAuth;
 
@@ -46,12 +48,13 @@ public class MainActivity extends Activity {
     private static final int REQ_PERMS   = 1002;
 
     private WebView        webView;
-    private LocalAssetServer assetServer;
-    private String         assetBaseUrl = "";
-    private String         pendingUpiUri = "";
+    private boolean pageReady;
+    private String pendingImageScript;
+    private volatile String pendingUpiUri = "";
 
     // Async bridge
-    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ExecutorService executor = new ThreadPoolExecutor(4, 4, 0L,
+            TimeUnit.SECONDS, new ArrayBlockingQueue<>(16));
     private final ConcurrentHashMap<String, Future<?>> pendingReqs = new ConcurrentHashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -65,13 +68,7 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(0xFF07090F);
         getWindow().setNavigationBarColor(0xFF07090F);
 
-        // Start local asset server for getUserMedia support
-        assetServer = new LocalAssetServer(this);
-        try {
-            assetBaseUrl = assetServer.start();
-        } catch (Exception e) {
-            assetBaseUrl = ""; // fallback to file://
-        }
+        PackagedAssets assets = new PackagedAssets(getAssets());
 
         webView = new WebView(this);
         webView.setBackgroundColor(0xFF07090F);
@@ -79,19 +76,36 @@ public class MainActivity extends Activity {
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setMediaPlaybackRequiresUserGesture(false);
-        if (!assetBaseUrl.isEmpty()) {
-            ws.setAllowFileAccess(false);            // not needed when using local server
-            ws.setAllowContentAccess(true);
-        } else {
-            ws.setAllowFileAccess(true);
-        }
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        webView.setWebViewClient(new android.webkit.WebViewClient() {
+            @Override public android.webkit.WebResourceResponse shouldInterceptRequest(
+                    WebView view, android.webkit.WebResourceRequest request) {
+                return assets.load(request);
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (!PackagedAssets.ENTRY.equals(url)) return;
+                pageReady = true;
+                if (pendingImageScript != null) {
+                    view.evaluateJavascript(pendingImageScript, null);
+                    pendingImageScript = null;
+                }
+            }
+
+            @Override public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                return true;
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
                 // Grant RESOURCE_VIDEO_CAPTURE when CAMERA permission is granted
-                if (checkSelfPermission(Manifest.permission.CAMERA)
+                if (PackagedAssets.ORIGIN.equals(request.getOrigin().toString())
+                        && java.util.Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                        && checkSelfPermission(Manifest.permission.CAMERA)
                         == PackageManager.PERMISSION_GRANTED) {
-                    request.grant(request.getResources());
+                    request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                 } else {
                     request.deny();
                 }
@@ -102,10 +116,7 @@ public class MainActivity extends Activity {
 
         handleIncomingIntent(getIntent());
 
-        String url = assetBaseUrl.isEmpty()
-                ? "file:///android_asset/index.html"
-                : assetBaseUrl + "index.html";
-        webView.loadUrl(url);
+        webView.loadUrl(PackagedAssets.ENTRY);
     }
 
     @Override
@@ -114,9 +125,8 @@ public class MainActivity extends Activity {
         BridgeStore.mainActivityForeground = true;
         // Register event listener to push events to WebView
         eventListener = (eventType, payloadJson) -> {
-            String escaped = payloadJson.replace("\\", "\\\\").replace("'", "\\'");
-            String js = "window.onBridgeEvent && window.onBridgeEvent('"
-                    + eventType + "', '" + escaped + "')";
+            String js = "window.onBridgeEvent && window.onBridgeEvent("
+                    + JSONObject.quote(eventType) + "," + JSONObject.quote(payloadJson) + ")";
             mainHandler.post(() -> webView.evaluateJavascript(js, null));
         };
         BridgeStore.addListener(eventListener);
@@ -134,7 +144,6 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (assetServer != null) assetServer.stop();
         executor.shutdownNow();
         super.onDestroy();
     }
@@ -152,9 +161,9 @@ public class MainActivity extends Activity {
         // UPI deep-link
         if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
             String uri = intent.getData().toString();
-            if (uri.startsWith("upi://")) {
+            if ("upi".equalsIgnoreCase(intent.getData().getScheme())) {
                 pendingUpiUri = uri;
-                if (webView != null) {
+                if (pageReady) {
                     String safe = JSONObject.quote(uri);
                     webView.post(() -> webView.evaluateJavascript(
                             "window.onIncomingUpi && window.onIncomingUpi(" + safe + ")", null));
@@ -164,28 +173,39 @@ public class MainActivity extends Activity {
         // Share image intent
         if (Intent.ACTION_SEND.equals(action)) {
             Uri imageUri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (imageUri != null) {
-                executor.submit(() -> {
-                    try {
-                        InputStream is = getContentResolver().openInputStream(imageUri);
+            if (imageUri != null && "content".equals(imageUri.getScheme())) {
+                if (!submitBackground(() -> {
+                    try (InputStream is = getContentResolver().openInputStream(imageUri)) {
                         if (is == null) return;
                         ByteArrayOutputStream baos = new ByteArrayOutputStream();
                         byte[] buf = new byte[8192];
                         int n;
-                        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
-                        is.close();
+                        while ((n = is.read(buf)) != -1) {
+                            if (baos.size() + n > 4 * 1024 * 1024) throw new java.io.IOException("Image exceeds 4 MiB");
+                            baos.write(buf, 0, n);
+                        }
                         byte[] raw = baos.toByteArray();
-                        String mime = getContentResolver().getType(imageUri);
-                        if (mime == null) mime = "image/jpeg";
+                        android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                                (long)bounds.outWidth * bounds.outHeight > 8000000)
+                            throw new java.io.IOException("Unsupported image or exceeds 8 megapixels");
+                        String mime = bounds.outMimeType;
                         String b64  = Base64.getEncoder().encodeToString(raw);
                         String dataUrl = "data:" + mime + ";base64," + b64;
                         String safe    = JSONObject.quote(dataUrl);
-                        mainHandler.post(() -> webView.evaluateJavascript(
-                                "window.onIncomingQrImage && window.onIncomingQrImage(" + safe + ")", null));
+                        String script = "window.onIncomingQrImage && window.onIncomingQrImage(" + safe + ")";
+                        mainHandler.post(() -> {
+                            if (isDestroyed()) return;
+                            if (pageReady) webView.evaluateJavascript(script, null);
+                            else pendingImageScript = script;
+                        });
                     } catch (Exception e) {
-                        BridgeStore.addLog("Image share error: " + e.getMessage());
+                        mainHandler.post(() -> Toast.makeText(MainActivity.this,
+                                "Use a QR image under 4 MiB and 8 megapixels", Toast.LENGTH_LONG).show());
                     }
-                });
+                })) Toast.makeText(this, "Device busy. Try again.", Toast.LENGTH_SHORT).show();
             }
         }
     }
@@ -210,11 +230,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ── NativeBridge ──────────────────────────────────────────────────────────
+    // �� NativeBridge ����������������������������������������������������������
 
     public class NativeBridge {
 
-        // ── Config ────────────────────────────────────────────────────────────
+        // �� Config ������������������������������������������������������������
 
         @JavascriptInterface
         public String getConfig() {
@@ -280,31 +300,45 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String newEnrollment() { return GatewayTls.enrollment(GatewayService.getLocalIpAddress()); }
+
+        @JavascriptInterface
+        public void trustGateway(String pin) {
+            if (pin.matches("[A-Za-z0-9_-]{43}"))
+                BridgeStore.prefs(MainActivity.this).edit().putString("gatewayTlsPin", pin).apply();
+        }
+
+        @JavascriptInterface
         public void setPairingSecret(String hex) {
             BridgeStore.setPairingSecret(MainActivity.this, hex == null ? "" : hex.trim());
         }
 
-        // ── Async API call (non-blocking) ─────────────────────────────────────
+        // �� Async API call (non-blocking) �������������������������������������
 
         @JavascriptInterface
         public void apiCallAsync(String reqId, String method, String path, String bodyJson) {
             String ip     = BridgeStore.getGatewayIp(MainActivity.this);
             String secret = BridgeStore.getPairingSecret(MainActivity.this);
 
-            Future<?> fut = executor.submit(() -> {
+            java.util.concurrent.FutureTask<Void> task = new java.util.concurrent.FutureTask<>(() -> {
                 String result;
                 if (ip.isEmpty()) {
                     result = "{\"ok\":false,\"error\":\"Gateway IP not set\"}";
                 } else {
-                    result = performHttpCall(method, path, bodyJson, ip, secret);
+                    result = GatewayRpc.call(MainActivity.this, method, path, bodyJson, ip, secret);
                 }
-                final String json = result;
-                mainHandler.post(() -> webView.evaluateJavascript(
-                        "window.__onNativeResult && window.__onNativeResult('"
-                                + escapeJs(reqId) + "', " + json + ")", null));
-                pendingReqs.remove(reqId);
-            });
-            pendingReqs.put(reqId, fut);
+                String js = "window.__onNativeResult && window.__onNativeResult("
+                        + JSONObject.quote(reqId) + "," + JSONObject.quote(result) + ")";
+                mainHandler.post(() -> webView.evaluateJavascript(js, null));
+                return null;
+            }) {
+                @Override protected void done() { pendingReqs.remove(reqId, this); }
+            };
+            if (pendingReqs.putIfAbsent(reqId, task) != null) return;
+            if (!submitBackground(task)) {
+                task.cancel(false);
+                sendBusy(reqId);
+            }
         }
 
         /** Cancel an in-flight request (best-effort). */
@@ -314,64 +348,20 @@ public class MainActivity extends Activity {
             if (fut != null) fut.cancel(true);
         }
 
-        /** Legacy synchronous apiCall — kept for compatibility; avoid in UI thread. */
+        /** Legacy synchronous apiCall - kept for compatibility; avoid in UI thread. */
         @JavascriptInterface
         public String apiCall(String method, String path, String bodyJson) {
             String ip     = BridgeStore.getGatewayIp(MainActivity.this);
             String secret = BridgeStore.getPairingSecret(MainActivity.this);
             if (ip.isEmpty()) return "{\"ok\":false,\"error\":\"Gateway IP not set\"}";
-            return performHttpCall(method, path, bodyJson, ip, secret);
+            return GatewayRpc.call(MainActivity.this, method, path, bodyJson, ip, secret);
         }
 
-        private String performHttpCall(String method, String path, String bodyJson,
-                                       String ip, String secret) {
-            java.net.HttpURLConnection conn = null;
-            try {
-                boolean needsAuth = !path.startsWith("/api/ping") && !path.startsWith("/api/pair");
-                long   tsMs  = System.currentTimeMillis();
-                String nonce = UUID.randomUUID().toString();
-                String body  = bodyJson == null ? "{}" : bodyJson;
-                String sig   = "";
-                if (needsAuth && !secret.isEmpty()) {
-                    sig = HmacAuth.sign(secret, method, path, tsMs, nonce,
-                            body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                }
-                java.net.URL url = new java.net.URL("http://" + ip + ":" + GatewayService.HTTP_PORT + path);
-                conn = (java.net.HttpURLConnection) url.openConnection();
-                conn.setRequestMethod(method);
-                conn.setConnectTimeout(2500);
-                conn.setReadTimeout(4000);
-                conn.setRequestProperty("X-Bridge-Ts",    String.valueOf(tsMs));
-                conn.setRequestProperty("X-Bridge-Nonce", nonce);
-                if (!sig.isEmpty()) conn.setRequestProperty("X-Bridge-Sig", sig);
-                if ("POST".equalsIgnoreCase(method)) {
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                    byte[] out = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                    try (java.io.OutputStream os = conn.getOutputStream()) { os.write(out); }
-                }
-                int code = conn.getResponseCode();
-                java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(
-                        code >= 400 && conn.getErrorStream() != null
-                                ? conn.getErrorStream() : conn.getInputStream(),
-                        java.nio.charset.StandardCharsets.UTF_8));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line);
-                return sb.toString();
-            } catch (Exception e) {
-                return "{\"ok\":false,\"error\":"
-                        + JSONObject.quote(e.getMessage() == null ? "Connection failed" : e.getMessage()) + "}";
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-        }
-
-        // ── Async gateway detect ──────────────────────────────────────────────
+        // �� Async gateway detect ����������������������������������������������
 
         @JavascriptInterface
         public void detectGatewayAsync(String reqId) {
-            executor.submit(() -> {
+            if (!submitBackground(() -> {
                 // 1. UDP beacon
                 String ip = DiscoveryHelper.receiveBeacon(GatewayService.UDP_PORT, 1600);
                 // 2. ConnectivityManager
@@ -380,10 +370,10 @@ public class MainActivity extends Activity {
                 if (ip == null) ip = "192.168.43.1";
                 final String found = ip;
                 mainHandler.post(() -> webView.evaluateJavascript(
-                        "window.__onNativeResult && window.__onNativeResult('"
-                                + escapeJs(reqId) + "', {\"ok\":true,\"ip\":"
+                        "window.__onNativeResult && window.__onNativeResult("
+                                + JSONObject.quote(reqId) + ", {\"ok\":true,\"ip\":"
                                 + JSONObject.quote(found) + "})", null));
-            });
+            })) sendBusy(reqId);
         }
 
         /** Legacy synchronous detectGatewayIp. */
@@ -394,7 +384,7 @@ public class MainActivity extends Activity {
             return ip != null ? ip : "192.168.43.1";
         }
 
-        // ── UPI / payees ──────────────────────────────────────────────────────
+        // �� UPI / payees ������������������������������������������������������
 
         @JavascriptInterface
         public String getPinnedPayees() { return BridgeStore.getPinnedPayees(MainActivity.this); }
@@ -411,10 +401,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void clearPendingUpi() { pendingUpiUri = ""; }
 
-        // ── Services ──────────────────────────────────────────────────────────
+        // �� Services ����������������������������������������������������������
 
         @JavascriptInterface
         public void startGateway() {
+            stopService(new Intent(MainActivity.this, ClientService.class));
             startForegroundService(new Intent(MainActivity.this, GatewayService.class));
         }
 
@@ -425,6 +416,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void startClientSync() {
+            stopService(new Intent(MainActivity.this, GatewayService.class));
             startForegroundService(new Intent(MainActivity.this, ClientService.class));
         }
 
@@ -433,12 +425,12 @@ public class MainActivity extends Activity {
             stopService(new Intent(MainActivity.this, ClientService.class));
         }
 
-        // ── Logs ──────────────────────────────────────────────────────────────
+        // �� Logs ��������������������������������������������������������������
 
         @JavascriptInterface
         public String getGatewayLogs() { return BridgeStore.getLogsJson().toString(); }
 
-        // ── Contacts ──────────────────────────────────────────────────────────
+        // �� Contacts ����������������������������������������������������������
 
         @JavascriptInterface
         public String getContactsJson() {
@@ -480,7 +472,7 @@ public class MainActivity extends Activity {
             });
         }
 
-        // ── Bluetooth devices ─────────────────────────────────────────────────
+        // �� Bluetooth devices �������������������������������������������������
 
         @JavascriptInterface
         public String getPairedBluetoothDevices() {
@@ -498,7 +490,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) { return "[]"; }
         }
 
-        // ── UI helpers ────────────────────────────────────────────────────────
+        // �� UI helpers ��������������������������������������������������������
 
         @JavascriptInterface
         public void haptic(String level) {
@@ -527,7 +519,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
         }
 
-        // ── Permissions ───────────────────────────────────────────────────────
+        // �� Permissions �������������������������������������������������������
 
         @JavascriptInterface
         public void requestGatewayPermissions() {
@@ -593,10 +585,16 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ── Utilities ─────────────────────────────────────────────────────────────
+    // �� Utilities �������������������������������������������������������������
 
-    private static String escapeJs(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("'", "\\'");
+    private boolean submitBackground(Runnable work) {
+        try { executor.execute(work); return true; }
+        catch (RejectedExecutionException full) { return false; }
+    }
+
+    private void sendBusy(String reqId) {
+        String js = "window.__onNativeResult && window.__onNativeResult(" + JSONObject.quote(reqId)
+                + ",{ok:false,error:'Device busy. Try again.'})";
+        mainHandler.post(() -> webView.evaluateJavascript(js, null));
     }
 }

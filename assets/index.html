@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>SimBridge</title>
 <link rel="stylesheet" href="fonts.css" />
 <link rel="stylesheet" href="styles.css" />
@@ -17,7 +18,7 @@
           <svg viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
         </div>
         <span>SimBridge</span>
-        <span class="ver-tag">v3.1</span>
+        <span class="ver-tag">v3.2</span>
       </div>
       <div class="status-line">
         <span id="statusDot" class="dot"></span>
@@ -26,8 +27,8 @@
       </div>
     </div>
     <div class="mode-pill">
-      <button id="btnModeClient" class="active" onclick="setMode('client')">F29</button>
-      <button id="btnModeGateway" onclick="setMode('gateway')">M02</button>
+      <button id="btnModeClient" class="active" data-action="setMode" data-arg="client">F29</button>
+      <button id="btnModeGateway" data-action="setMode" data-arg="gateway">M02</button>
     </div>
   </div>
 </div>
@@ -43,14 +44,14 @@
       <span class="pill ok">Live</span>
     </div>
     <div class="row">
-      <button id="btnAnswer" class="btn btn-green btn-sm" onclick="answerCall()">Answer</button>
-      <button class="btn btn-red btn-sm" onclick="endCall()">End</button>
-      <button class="btn btn-sm" onclick="toggleSpeaker()">Speaker</button>
+      <button id="btnAnswer" class="btn btn-green btn-sm" data-action="answerCall">Answer</button>
+      <button class="btn btn-red btn-sm" data-action="endCall">End</button>
+      <button class="btn btn-sm" id="btnSpeaker" aria-pressed="false" data-action="toggleSpeaker">Speaker off</button>
     </div>
     <div id="quickRejectRow" class="quick-reject-row">
-      <button class="quick-reject-chip" onclick="rejectWithSms('In a meeting, will call back.')">In a meeting</button>
-      <button class="quick-reject-chip" onclick="rejectWithSms('Can\'t talk right now, call you soon.')">Call back</button>
-      <button class="quick-reject-chip" onclick="rejectWithSms('Busy right now, please text.')">Please text</button>
+      <button class="quick-reject-chip" data-action="rejectWithSms" data-arg="In a meeting, will call back.">In a meeting</button>
+      <button class="quick-reject-chip" data-action="rejectWithSms" data-arg="Can&#x27;t talk right now, call you soon.">Call back</button>
+      <button class="quick-reject-chip" data-action="rejectWithSms" data-arg="Busy right now, please text.">Please text</button>
     </div>
   </div>
 
@@ -59,8 +60,8 @@
     <!-- TAB: CALLS -->
     <div id="tabCalls">
       <div class="seg-bar">
-        <button id="subKeypad" class="active" onclick="setCallSub('Keypad')">Keypad</button>
-        <button id="subRecents" onclick="setCallSub('Recents')">Recents</button>
+        <button id="subKeypad" class="active" data-action="setCallSub" data-arg="Keypad">Keypad</button>
+        <button id="subRecents" data-action="setCallSub" data-arg="Recents">Recents</button>
       </div>
 
       <div id="viewKeypad" class="dial-stage">
@@ -69,34 +70,34 @@
 
         <div class="dial-top">
           <div id="dialDisplay" class="dial-num mono"></div>
-          <button id="delBtn" class="del-icon hidden" onclick="delDigit()" oncontextmenu="clearDial();return false;">
+          <button id="delBtn" class="del-icon hidden" data-action="delDigit" data-hold="clear">
             <svg viewBox="0 0 24 24"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg>
           </button>
         </div>
 
         <div class="keypad">
-          <div class="key" onclick="addDigit('1')"><b>1</b><span>&nbsp;</span></div>
-          <div class="key" onclick="addDigit('2')"><b>2</b><span>ABC</span></div>
-          <div class="key" onclick="addDigit('3')"><b>3</b><span>DEF</span></div>
-          <div class="key" onclick="addDigit('4')"><b>4</b><span>GHI</span></div>
-          <div class="key" onclick="addDigit('5')"><b>5</b><span>JKL</span></div>
-          <div class="key" onclick="addDigit('6')"><b>6</b><span>MNO</span></div>
-          <div class="key" onclick="addDigit('7')"><b>7</b><span>PQRS</span></div>
-          <div class="key" onclick="addDigit('8')"><b>8</b><span>TUV</span></div>
-          <div class="key" onclick="addDigit('9')"><b>9</b><span>WXYZ</span></div>
-          <div class="key" onclick="addDigit('*')"><b>*</b><span>&nbsp;</span></div>
-          <div class="key" onclick="addDigit('0')" oncontextmenu="addDigit('+');return false;"><b>0</b><span>+</span></div>
-          <div class="key" onclick="addDigit('#')"><b>#</b><span>&nbsp;</span></div>
+          <div class="key" data-action="addDigit" data-arg="1"><b>1</b><span>&nbsp;</span></div>
+          <div class="key" data-action="addDigit" data-arg="2"><b>2</b><span>ABC</span></div>
+          <div class="key" data-action="addDigit" data-arg="3"><b>3</b><span>DEF</span></div>
+          <div class="key" data-action="addDigit" data-arg="4"><b>4</b><span>GHI</span></div>
+          <div class="key" data-action="addDigit" data-arg="5"><b>5</b><span>JKL</span></div>
+          <div class="key" data-action="addDigit" data-arg="6"><b>6</b><span>MNO</span></div>
+          <div class="key" data-action="addDigit" data-arg="7"><b>7</b><span>PQRS</span></div>
+          <div class="key" data-action="addDigit" data-arg="8"><b>8</b><span>TUV</span></div>
+          <div class="key" data-action="addDigit" data-arg="9"><b>9</b><span>WXYZ</span></div>
+          <div class="key" data-action="addDigit" data-arg="*"><b>*</b><span>&nbsp;</span></div>
+          <div class="key" data-action="addDigit" data-arg="0" data-hold="plus"><b>0</b><span>+</span></div>
+          <div class="key" data-action="addDigit" data-arg="#"><b>#</b><span>&nbsp;</span></div>
         </div>
 
         <div class="call-actions">
-          <button class="act-side" onclick="pickContact()" title="Contacts">
+          <button class="act-side" data-action="pickContact" title="Contacts">
             <svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           </button>
-          <button class="act-call" onclick="dialNow()" title="Call via Gateway">
+          <button class="act-call" data-action="dialNow" title="Call via Gateway">
             <svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
           </button>
-          <button class="act-side end" onclick="endCall()" title="End Call">
+          <button class="act-side end" data-action="endCall" title="End Call">
             <svg viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07"/><line x1="23" y1="1" x2="1" y2="23"/></svg>
           </button>
         </div>
@@ -105,11 +106,11 @@
       <div id="viewRecents" class="card hidden">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
           <div class="sec-title" style="margin:0;" id="recentsTitle">Gateway Call History</div>
-          <button class="btn btn-sm" style="width:auto;padding:6px 12px;" onclick="pollState(true)">Sync</button>
+          <button class="btn btn-sm" style="width:auto;padding:6px 12px;" data-action="pollState" data-arg="true">Sync</button>
         </div>
         <div class="filter-row">
-          <input id="callSearch" placeholder="Search name or number..." style="margin:0;flex:1;padding:8px 12px;font-size:12px;" oninput="renderCallLogsFiltered()" />
-          <button id="btnMissedFilter" class="filter-pill" onclick="toggleMissedFilter()">Missed</button>
+          <input id="callSearch" placeholder="Search name or number..." style="margin:0;flex:1;padding:8px 12px;font-size:12px;" data-input-action="renderCallLogsFiltered" />
+          <button id="btnMissedFilter" class="filter-pill" data-action="toggleMissedFilter">Missed</button>
         </div>
         <div id="callLogsList"><div style="color:var(--muted);font-size:13px;padding:12px 0;">Waiting for Gateway...</div></div>
       </div>
@@ -119,26 +120,34 @@
     <div id="tabSms" class="hidden">
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <div class="sec-title" style="margin:0;">Messages &amp; OTPs</div>
+          <div class="sec-title" style="margin:0;">Messages</div>
           <div style="display:flex;gap:8px;">
-            <button class="btn btn-accent btn-sm" style="width:auto;padding:7px 13px;" onclick="toggleCompose()">+ New</button>
-            <button class="btn btn-sm" style="width:auto;padding:7px 12px;" onclick="pollState(true)">Sync</button>
+            <button class="btn btn-accent btn-sm" style="width:auto;padding:7px 13px;" data-action="composeNewSms">New message</button>
+            <button class="btn btn-sm" style="width:auto;padding:7px 12px;" data-action="pollState" data-arg="true">Sync</button>
           </div>
         </div>
-        <div class="filter-row">
-          <button id="smsFilterAll" class="filter-pill active" onclick="setSmsFilter('all')">All</button>
-          <button id="smsFilterOtp" class="filter-pill" onclick="setSmsFilter('otp')">OTPs</button>
-          <button id="smsFilterTxn" class="filter-pill" onclick="setSmsFilter('txn')">Txns</button>
-          <input id="smsSearch" placeholder="Search..." style="margin:0;flex:1;padding:6px 10px;font-size:12px;" oninput="renderSmsFiltered()" />
+        <div id="smsThread" class="sms-thread hidden">
+          <button class="filter-pill" data-action="closeSmsThread">All messages</button>
+          <strong id="smsThreadNumber"></strong>
+          <button class="filter-pill" data-action="replySms">Reply</button>
+        </div>
+        <div id="smsFilters" class="filter-row">
+          <button id="smsFilterAll" class="filter-pill active" data-action="setSmsFilter" data-arg="all">All</button>
+          <button id="smsFilterOtp" class="filter-pill" data-action="setSmsFilter" data-arg="otp">OTPs</button>
+          <button id="smsFilterTxn" class="filter-pill" data-action="setSmsFilter" data-arg="txn">Txns</button>
+          <input id="smsSearch" placeholder="Search..." style="margin:0;flex:1;padding:6px 10px;font-size:12px;" data-input-action="renderSmsFiltered" />
         </div>
         <div id="composeBox" class="hidden" style="margin:12px 0;padding:14px;background:rgba(7,9,15,0.55);border:1px solid var(--border);border-radius:16px;">
           <div id="simBarSms" class="sim-bar hidden"></div>
           <div class="row">
-            <input id="smsTo" type="tel" placeholder="Number (+91...)" />
-            <button class="btn btn-sm" style="flex:0.35;margin-bottom:10px;" onclick="pickContactForSms()">Pick</button>
+            <input id="smsTo" type="tel" aria-label="Recipient phone number" placeholder="Number (+91...)" />
+            <button class="btn btn-sm" style="flex:0.35;margin-bottom:10px;" data-action="pickContactForSms">Contacts</button>
           </div>
-          <textarea id="smsBody" rows="2" placeholder="Write message..."></textarea>
-          <button class="btn btn-green btn-sm" onclick="sendSms()">Send via Jio SIM</button>
+          <textarea id="smsBody" rows="2" aria-label="Message" placeholder="Write message..."></textarea>
+          <div class="row">
+            <button id="btnSendSms" class="btn btn-green btn-sm" data-action="sendSms">Send SMS</button>
+            <button class="btn btn-sm" data-action="closeSmsCompose">Close</button>
+          </div>
         </div>
         <div id="smsList"><div style="color:var(--muted);font-size:13px;padding:12px 0;">Waiting for Gateway...</div></div>
       </div>
@@ -151,8 +160,8 @@
         <div id="pendingUpiMeta" style="font-size:18px;font-weight:700;margin-bottom:4px;"></div>
         <div id="pendingUpiRaw" class="mono" style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:12px;"></div>
         <div class="row">
-          <button class="btn btn-green btn-sm" onclick="pushPendingUpi()">Push to Gateway</button>
-          <button class="btn btn-sm" style="flex:0.4;" onclick="clearPendingUpi()">Dismiss</button>
+          <button class="btn btn-green btn-sm" data-action="pushPendingUpi">Push to Gateway</button>
+          <button class="btn btn-sm" style="flex:0.4;" data-action="clearPendingUpi">Dismiss</button>
         </div>
       </div>
 
@@ -161,8 +170,8 @@
         <div style="font-size:12px;color:var(--muted);margin-bottom:14px;line-height:1.5;">
           Scan any shop QR in-app or share a QR image — static QRs pop a fast ₹ numpad before pushing to your Gateway phone.
         </div>
-        <button class="btn btn-accent" onclick="openQrScanner('upi')" style="margin-bottom:14px;">Scan QR with Camera</button>
-        <div class="toggle-row" onclick="toggleAutoPush()">
+        <button class="btn btn-accent" data-action="openQrScanner" data-arg="upi" style="margin-bottom:14px;">Scan QR with Camera</button>
+        <div class="toggle-row" data-action="toggleAutoPush">
           <div>
             <div style="font-size:13px;font-weight:600;">Zero-Tap Auto-Push</div>
             <div style="font-size:11px;color:var(--muted);">Instant push when QR already has amount</div>
@@ -182,14 +191,14 @@
       <div class="card">
         <div class="sec-title">Quick Pay via Gateway</div>
         <div class="app-chips">
-          <button id="chip_gpay" class="app-chip active" onclick="pickUpiApp('gpay')">GPay</button>
-          <button id="chip_phonepe" class="app-chip" onclick="pickUpiApp('phonepe')">PhonePe</button>
-          <button id="chip_paytm" class="app-chip" onclick="pickUpiApp('paytm')">Paytm</button>
-          <button id="chip_bhim" class="app-chip" onclick="pickUpiApp('bhim')">BHIM</button>
-          <button id="chip_cred" class="app-chip" onclick="pickUpiApp('cred')">Cred</button>
-          <button id="chip_amazon" class="app-chip" onclick="pickUpiApp('amazon')">Amazon</button>
-          <button id="chip_whatsapp" class="app-chip" onclick="pickUpiApp('whatsapp')">WhatsApp</button>
-          <button id="chip_any" class="app-chip" onclick="pickUpiApp('any')">Any</button>
+          <button id="chip_gpay" class="app-chip active" data-action="pickUpiApp" data-arg="gpay">GPay</button>
+          <button id="chip_phonepe" class="app-chip" data-action="pickUpiApp" data-arg="phonepe">PhonePe</button>
+          <button id="chip_paytm" class="app-chip" data-action="pickUpiApp" data-arg="paytm">Paytm</button>
+          <button id="chip_bhim" class="app-chip" data-action="pickUpiApp" data-arg="bhim">BHIM</button>
+          <button id="chip_cred" class="app-chip" data-action="pickUpiApp" data-arg="cred">Cred</button>
+          <button id="chip_amazon" class="app-chip" data-action="pickUpiApp" data-arg="amazon">Amazon</button>
+          <button id="chip_whatsapp" class="app-chip" data-action="pickUpiApp" data-arg="whatsapp">WhatsApp</button>
+          <button id="chip_any" class="app-chip" data-action="pickUpiApp" data-arg="any">Any</button>
         </div>
         <input id="upiVpa" placeholder="UPI ID (merchant@okaxis) or upi:// link" />
         <div class="row">
@@ -197,8 +206,8 @@
           <input id="upiName" placeholder="Payee name" />
         </div>
         <div class="row">
-          <button class="btn btn-green" onclick="pushManualUpi()">Push to Gateway</button>
-          <button class="btn" style="flex:0.42;" onclick="pinCurrentPayee()">Pin</button>
+          <button class="btn btn-green" data-action="pushManualUpi">Push to Gateway</button>
+          <button class="btn" style="flex:0.42;" data-action="pinCurrentPayee">Pin</button>
         </div>
       </div>
 
@@ -220,29 +229,27 @@
           Status: <span id="connStatusText" style="color:var(--amber);font-weight:600;">Checking...</span>
         </div>
         <div class="row" style="margin-bottom:10px;">
-          <button class="btn btn-accent btn-sm" onclick="autoDetectIp()">Auto-Detect IP</button>
-          <button class="btn btn-sm" onclick="openQrScanner('pair')">Scan Pairing QR</button>
+          <button class="btn btn-accent btn-sm" data-action="autoDetectIp">Auto-Detect IP</button>
+          <button class="btn btn-sm" data-action="openQrScanner" data-arg="pair">Scan Pairing QR</button>
         </div>
         <input id="cfgIp" class="mono" placeholder="Gateway IP (e.g. 192.168.43.1)" />
-        <input id="cfgPin" class="mono" placeholder="Pairing PIN (default 2902)" />
         <div class="row" style="margin-bottom:10px;">
-          <button class="btn btn-green btn-sm" onclick="pairAndConnect()">Pair &amp; Connect</button>
-          <button id="btnClientSync" class="btn btn-sm" onclick="toggleClientSync()">Start Live Link</button>
+          <button id="btnClientSync" class="btn btn-sm" data-action="toggleClientSync">Start Live Link</button>
         </div>
       </div>
 
       <div class="card">
         <div class="sec-title">Transport &amp; Bluetooth Fallback</div>
-        <select id="cfgTransport" onchange="saveExtConfig()">
+        <select id="cfgTransport" data-change-action="saveExtConfig">
           <option value="auto">Auto (Wi-Fi SSE + Bluetooth Fallback)</option>
           <option value="wifi">Wi-Fi SSE Only</option>
           <option value="bluetooth">Bluetooth RFCOMM Only</option>
         </select>
         <div class="row">
-          <select id="cfgBtMac" onchange="saveExtConfig()" style="margin-bottom:0;">
+          <select id="cfgBtMac" data-change-action="saveExtConfig" style="margin-bottom:0;">
             <option value="">Select paired Gateway Bluetooth...</option>
           </select>
-          <button class="btn btn-sm" style="flex:0.35;" onclick="refreshBtDevices()">Refresh</button>
+          <button class="btn btn-sm" style="flex:0.35;" data-action="refreshBtDevices">Refresh</button>
         </div>
       </div>
 
@@ -253,28 +260,28 @@
         </div>
         <input id="fwdNumber" type="tel" placeholder="Your main phone number (+91...)" />
         <div class="row">
-          <button class="btn btn-green btn-sm" onclick="setCallForward(true)">Enable (*21*)</button>
-          <button class="btn btn-red btn-sm" onclick="setCallForward(false)">Disable (#21#)</button>
+          <button class="btn btn-green btn-sm" data-action="setCallForward" data-arg="true">Enable (*21*)</button>
+          <button class="btn btn-red btn-sm" data-action="setCallForward" data-arg="false">Disable (#21#)</button>
         </div>
       </div>
 
       <div class="card">
         <div class="sec-title">Automations &amp; Nicknames</div>
-        <div class="toggle-row" onclick="toggleAutoCopyOtp()">
+        <div class="toggle-row" data-action="toggleAutoCopyOtp">
           <div>
             <div style="font-size:13px;font-weight:600;">Auto-Copy OTP to Clipboard</div>
             <div style="font-size:11px;color:var(--muted);">Copy incoming OTPs automatically</div>
           </div>
           <div id="autoCopyOtpSwitch" class="switch on"></div>
         </div>
-        <div class="toggle-row" onclick="toggleAutoBootClient()">
+        <div class="toggle-row" data-action="toggleAutoBootClient">
           <div>
             <div style="font-size:13px;font-weight:600;">Auto-Start Client on Boot</div>
             <div style="font-size:11px;color:var(--muted);">Keep live link active after restart</div>
           </div>
           <div id="autoBootClientSwitch" class="switch"></div>
         </div>
-        <div class="toggle-row" onclick="toggleConfirmCall()">
+        <div class="toggle-row" data-action="toggleConfirmCall">
           <div>
             <div style="font-size:13px;font-weight:600;">Confirm Before Dialing</div>
             <div style="font-size:11px;color:var(--muted);">Prevent accidental taps in Recents</div>
@@ -282,8 +289,8 @@
           <div id="confirmCallSwitch" class="switch"></div>
         </div>
         <div class="row" style="margin-top:10px;">
-          <input id="cfgGwAlias" placeholder="Gateway name (M02)" onchange="saveExtConfig()" style="margin:0;" />
-          <input id="cfgClientAlias" placeholder="Client name (F29)" onchange="saveExtConfig()" style="margin:0;" />
+          <input id="cfgGwAlias" placeholder="Gateway name (M02)" data-change-action="saveExtConfig" style="margin:0;" />
+          <input id="cfgClientAlias" placeholder="Client name (F29)" data-change-action="saveExtConfig" style="margin:0;" />
         </div>
       </div>
 
@@ -293,8 +300,8 @@
           Ring your Gateway phone at max alarm volume even if it's buried in a bag.
         </div>
         <div class="row">
-          <button class="btn btn-amber btn-sm" onclick="findM02(false)">Ring Gateway Loudly</button>
-          <button class="btn btn-sm" style="flex:0.45;" onclick="findM02(true)">Stop</button>
+          <button class="btn btn-amber btn-sm" data-action="findM02" data-arg="false">Ring Gateway Loudly</button>
+          <button class="btn btn-sm" style="flex:0.45;" data-action="findM02" data-arg="true">Stop</button>
         </div>
       </div>
 
@@ -306,8 +313,8 @@
           <span id="pClientBatt" class="pill warn">Battery</span>
         </div>
         <div class="row">
-          <button class="btn btn-sm" onclick="Native.requestClientPermissions()">Grant Perms</button>
-          <button class="btn btn-sm" onclick="Native.requestBatteryOptimizationExemption()">Unrestrict Battery</button>
+          <button class="btn btn-sm" data-action="requestClientPermissions">Grant Perms</button>
+          <button class="btn btn-sm" data-action="requestBatteryOptimizationExemption">Unrestrict Battery</button>
         </div>
       </div>
     </div>
@@ -323,8 +330,8 @@
         </div>
         <span id="gwStatusPill" class="pill warn">Stopped</span>
       </div>
-      <input id="gwPin" class="mono" placeholder="Pairing PIN (default 2902)" onchange="saveAllConfig()" />
-      <button id="btnGwToggle" class="btn btn-green" onclick="toggleGateway()">Start Gateway Server</button>
+      <button class="btn" data-action="renderGatewayPairingQr">Generate pairing QR</button>
+      <button id="btnGwToggle" class="btn btn-green" data-action="toggleGateway">Start Gateway Server</button>
     </div>
 
     <div class="card" style="text-align:center;">
@@ -337,7 +344,7 @@
     </div>
 
     <div class="card">
-      <div class="toggle-row" onclick="toggleAutoBootGateway()">
+      <div class="toggle-row" data-action="toggleAutoBootGateway">
         <div>
           <div style="font-size:13px;font-weight:600;">Auto-Start on Boot</div>
           <div style="font-size:11px;color:var(--muted);">Start Gateway silently if phone restarts</div>
@@ -355,8 +362,8 @@
         <span id="pGwBt" class="pill warn">Bluetooth</span>
       </div>
       <div class="row">
-        <button class="btn btn-sm" onclick="Native.requestGatewayPermissions()">Grant SMS, Calls &amp; BT</button>
-        <button class="btn btn-sm" onclick="Native.openOverlaySettings()">Appear on Top</button>
+        <button class="btn btn-sm" data-action="requestGatewayPermissions">Grant SMS, Calls &amp; BT</button>
+        <button class="btn btn-sm" data-action="openOverlaySettings">Appear on Top</button>
       </div>
     </div>
 
@@ -371,7 +378,7 @@
 <div id="qrScannerModal" class="scanner-backdrop hidden">
   <div style="width:100%;max-width:320px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
     <div id="scannerTitle" style="font-size:15px;font-weight:700;">Scan UPI QR</div>
-    <button class="btn btn-sm" style="width:auto;padding:7px 14px;" onclick="closeQrScanner()">Close</button>
+    <button class="btn btn-sm" style="width:auto;padding:7px 14px;" data-action="closeQrScanner">Close</button>
   </div>
   <div class="scanner-frame">
     <video id="qrVideo" playsinline muted></video>
@@ -391,43 +398,43 @@
         <div style="font-size:11px;font-weight:700;color:#A5B4FC;letter-spacing:0.6px;text-transform:uppercase;">Enter Amount to Push</div>
         <div id="sheetPayee" style="font-size:17px;font-weight:700;margin-top:2px;">Merchant</div>
       </div>
-      <button class="btn btn-sm" style="width:auto;padding:7px 12px;" onclick="closeQrSheet()">Cancel</button>
+      <button class="btn btn-sm" style="width:auto;padding:7px 12px;" data-action="closeQrSheet">Cancel</button>
     </div>
     <div id="sheetAmt" class="sheet-amt mono">₹0</div>
     <div class="sheet-pad">
-      <div class="sheet-key" onclick="sheetKey('1')">1</div>
-      <div class="sheet-key" onclick="sheetKey('2')">2</div>
-      <div class="sheet-key" onclick="sheetKey('3')">3</div>
-      <div class="sheet-key" onclick="sheetKey('4')">4</div>
-      <div class="sheet-key" onclick="sheetKey('5')">5</div>
-      <div class="sheet-key" onclick="sheetKey('6')">6</div>
-      <div class="sheet-key" onclick="sheetKey('7')">7</div>
-      <div class="sheet-key" onclick="sheetKey('8')">8</div>
-      <div class="sheet-key" onclick="sheetKey('9')">9</div>
-      <div class="sheet-key" onclick="sheetKey('.')">.</div>
-      <div class="sheet-key" onclick="sheetKey('0')">0</div>
-      <div class="sheet-key" onclick="sheetKey('del')">⌫</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="1">1</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="2">2</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="3">3</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="4">4</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="5">5</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="6">6</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="7">7</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="8">8</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="9">9</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg=".">.</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="0">0</div>
+      <div class="sheet-key" data-action="sheetKey" data-arg="del">⌫</div>
     </div>
-    <button class="btn btn-green" onclick="confirmQrSheetPush()">Push to Gateway Now</button>
+    <button class="btn btn-green" data-action="confirmQrSheetPush">Push to Gateway Now</button>
   </div>
 </div>
 
 <!-- SLEEK GLASS BOTTOM DOCK -->
 <div id="clientNav" class="dock-wrap">
   <div class="dock">
-    <button id="navCalls" class="dock-btn active" onclick="showTab('Calls')">
+    <button id="navCalls" class="dock-btn active" data-action="showTab" data-arg="Calls">
       <svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
       <span>Calls</span>
     </button>
-    <button id="navSms" class="dock-btn" onclick="showTab('Sms')">
+    <button id="navSms" class="dock-btn" data-action="showTab" data-arg="Sms">
       <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-      <span>SMS</span>
+      <span>Messages</span>
     </button>
-    <button id="navUpi" class="dock-btn" onclick="showTab('Upi')">
+    <button id="navUpi" class="dock-btn" data-action="showTab" data-arg="Upi">
       <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h7"/></svg>
       <span>UPI</span>
     </button>
-    <button id="navSetup" class="dock-btn" onclick="showTab('Setup')">
+    <button id="navSetup" class="dock-btn" data-action="showTab" data-arg="Setup">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       <span>Setup</span>
     </button>

@@ -34,6 +34,7 @@ public class BridgeStore {
 
     // ── SmsItem ──────────────────────────────────────────────────────────────
     public static class SmsItem {
+        private java.util.BitSet sentParts;
         public final long   id;
         public final String from;
         public final String body;
@@ -123,6 +124,7 @@ public class BridgeStore {
 
     public static synchronized void addSms(String from, String body, long ts, boolean broadcast,
                                            Context ctx, String direction, String status, int simSlot) {
+        if (ctx != null) initSmsId(ctx);
         String safeFrom = from == null ? "Unknown" : from;
         String safeBody = body == null ? "" : body;
         // dedup
@@ -139,9 +141,24 @@ public class BridgeStore {
                                       direction, status, simSlot, cat, badge);
         smsList.add(0, created);
         while (smsList.size() > MAX_SMS) smsList.remove(smsList.size() - 1);
-        addLog("SMS from " + safeFrom + (otp.isEmpty() ? "" : " [OTP: " + otp + "]"));
+        addLog("SMS indexed");
         if (ctx != null) persistSmsId(ctx);
         if (broadcast) emitEvent("sms", created.toJson());
+    }
+
+    static synchronized void recordSentPart(long id, int part, int count, boolean success) {
+        if (count < 1 || part < 0 || part >= count) return;
+        for (SmsItem item : smsList) {
+            if (item.id != id || !"sending".equals(item.status)) continue;
+            if (!success) {
+                updateSmsStatus(id, "failed");
+            } else {
+                if (item.sentParts == null) item.sentParts = new java.util.BitSet(count);
+                item.sentParts.set(part);
+                if (item.sentParts.cardinality() == count) updateSmsStatus(id, "sent");
+            }
+            return;
+        }
     }
 
     /** Update status of an outgoing SMS by id; emits sms_status event. */
@@ -163,6 +180,7 @@ public class BridgeStore {
 
     /** Add an outgoing SMS placeholder (status="sending") and return its id. */
     public static synchronized long addOutgoingSms(Context ctx, String to, String body, int simSlot) {
+        if (ctx != null) initSmsId(ctx);
         long id  = nextSmsId++;
         String otp = OtpExtractor.extractOtp(body);
         String cat = OtpExtractor.classifyCategory(body);
@@ -190,7 +208,7 @@ public class BridgeStore {
             callerNumber = "";
         }
         callTs = System.currentTimeMillis();
-        addLog("Call -> " + callState + (callerNumber.isEmpty() ? "" : " (" + callerNumber + ")"));
+        addLog("Call -> " + callState);
         try {
             JSONObject ev = new JSONObject();
             ev.put("callState",    callState);
@@ -231,13 +249,22 @@ public class BridgeStore {
     public static String  getMode(Context ctx)                 { return prefs(ctx).getString("mode", "client"); }
     public static void    setMode(Context ctx, String mode)    { prefs(ctx).edit().putString("mode", mode).apply(); }
 
-    public static String  getPin(Context ctx)                  { return prefs(ctx).getString("pin", "2902"); }
-    public static void    setPin(Context ctx, String pin) {
-        prefs(ctx).edit().putString("pin", pin == null || pin.trim().isEmpty() ? "2902" : pin.trim()).apply();
+    public static synchronized String getPin(Context ctx) {
+        String pin = prefs(ctx).getString("pin", "");
+        if (pin.isEmpty() || "2902".equals(pin)) {
+            pin = String.format(java.util.Locale.US, "%06d", new java.security.SecureRandom().nextInt(1000000));
+            prefs(ctx).edit().putString("pin", pin).apply();
+        }
+        return pin;
     }
 
-    public static String  getPairingSecret(Context ctx)        { return prefs(ctx).getString("pairingSecret", ""); }
-    public static void    setPairingSecret(Context ctx, String hex) { prefs(ctx).edit().putString("pairingSecret", hex).apply(); }
+    public static synchronized void setPin(Context ctx, String value) {
+        String pin = value == null ? "" : value.trim();
+        if (!pin.isEmpty() && !"2902".equals(pin)) prefs(ctx).edit().putString("pin", pin).apply();
+    }
+
+    public static String  getPairingSecret(Context ctx)        { return prefs(ctx).getString("tlsPairingSecret", ""); }
+    public static void    setPairingSecret(Context ctx, String hex) { prefs(ctx).edit().putString("tlsPairingSecret", hex).apply(); }
 
     public static String  getGatewayIp(Context ctx)            { return prefs(ctx).getString("gateway_ip", "192.168.43.1"); }
     public static void    setGatewayIp(Context ctx, String ip) { prefs(ctx).edit().putString("gateway_ip", ip == null ? "" : ip.trim()).apply(); }

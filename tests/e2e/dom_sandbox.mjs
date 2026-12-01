@@ -954,7 +954,7 @@ export function parseHtmlFragment(html, ownerDocument = null) {
     }
   }
 
-  return root.childNodes;
+  return [...root.childNodes];
 }
 
 export class MockDocument {

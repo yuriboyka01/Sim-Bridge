@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nisanth.simbridge"
-    android:versionCode="4"
-    android:versionName="3.1.0">
+    android:versionCode="6"
+    android:versionName="3.2.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -38,7 +38,7 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
 
-    <!-- Camera for in-app QR scanner (optional — app works without it) -->
+    <!-- Camera for in-app QR scanner (optional - app works without it) -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -128,6 +128,8 @@
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+
+        <receiver android:name=".SmsSentReceiver" android:exported="false" />
 
         <receiver
             android:name=".OtpCopyReceiver"
