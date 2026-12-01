@@ -26,13 +26,49 @@ public class BridgeTests {
         passed++;
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        testHttpFraming();
+        testFullReplayCache();
         testHmacAuth();
         testRateLimiter();
         testOtpExtractor();
         testUpiUriHelper();
         testContactNormalizer();
         System.out.println("BridgeTests PASSED: " + passed + " assertions verified.");
+    }
+
+    private static void testHttpFraming() throws Exception {
+        String text = "? caf�";
+        byte[] body = text.getBytes(StandardCharsets.UTF_8);
+        String wire = "POST /api/sms/send HTTP/1.1\r\nContent-Length: " + body.length + "\r\n\r\n" + text;
+        java.io.DataInputStream input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(
+                (wire + "!").getBytes(StandardCharsets.UTF_8)));
+        com.nisanth.simbridge.core.HttpFraming req = com.nisanth.simbridge.core.HttpFraming.read(input);
+        check(java.util.Arrays.equals(body, req.body), "Unicode payload preserved byte for byte");
+        check(input.read() == '!', "No read past declared body");
+        for (String invalid : new String[]{"Content-Length: 2\r\n\r\nx", "Content-Length: 65537\r\n\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n", "Content-Length: 0\r\nContent-Length: 1\r\n\r\n"}) {
+            try {
+                com.nisanth.simbridge.core.HttpFraming.read(new java.io.DataInputStream(
+                        new java.io.ByteArrayInputStream(("POST / HTTP/1.1\r\n" + invalid).getBytes(StandardCharsets.UTF_8))));
+                throw new AssertionError("Invalid framing accepted");
+            } catch (java.io.IOException expected) { passed++; }
+        }
+    }
+
+    private static void testFullReplayCache() {
+        HmacAuth auth = new HmacAuth();
+        String key = HmacAuth.generateSecretHex();
+        for (int i = 0; i <= 2048; i++) {
+            String nonce = "n" + i;
+            String signature = HmacAuth.sign(key, "GET", "/", 1000, nonce, null);
+            check(auth.verifyAt(key, "GET", "/", "1000", nonce, signature, null, 1000) == (i < 2048),
+                    "Replay window capacity");
+        }
+        String first = HmacAuth.sign(key, "GET", "/", 1000, "n0", null);
+        check(!auth.verifyAt(key, "GET", "/", "1000", "n0", first, null, 1000), "Live nonce retained at capacity");
+        String fresh = HmacAuth.sign(key, "GET", "/", 62000, "n0", null);
+        check(auth.verifyAt(key, "GET", "/", "62000", "n0", fresh, null, 62000), "Expired capacity reclaimed");
     }
 
     private static void testHmacAuth() {

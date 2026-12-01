@@ -38,12 +38,17 @@ public class ClientService extends Service {
     private static final int    NOTIF_ID  = 102;
 
     private volatile boolean running        = false;
+    private String gatewayEpoch = "";
     private volatile long    lastSeenSmsId  = -1;
     private volatile String  lastCallState  = "IDLE";
     private volatile boolean wasRinging     = false;
     private volatile boolean wasAnswered    = false;
 
     // Transport state
+    static volatile BluetoothLink activeBluetooth;
+    private final BluetoothLink bluetooth = new BluetoothLink();
+    private volatile HttpURLConnection activeConnection;
+    private Thread transportThread;
     private volatile String linkState = "OFFLINE"; // "WIFI_SSE" | "BT_RFCOMM" | "RECONNECTING" | "OFFLINE"
 
     @Override
@@ -61,6 +66,11 @@ public class ClientService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        if (activeBluetooth == bluetooth) activeBluetooth = null;
+        bluetooth.stop();
+        if (transportThread != null) transportThread.interrupt();
+        HttpURLConnection active = activeConnection;
+        if (active != null) active.disconnect();
         BridgeStore.clientRunning  = false;
         BridgeStore.sseConnected   = false;
         setLinkState("OFFLINE");
@@ -70,7 +80,7 @@ public class ClientService extends Service {
     @Override
     public IBinder onBind(Intent intent) { return null; }
 
-    // ── Notification ──────────────────────────────────────────────────────────
+    // �� Notification ����������������������������������������������������������
 
     private void setupChannels() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -131,17 +141,17 @@ public class ClientService extends Service {
 
     private String stateLine(String state) {
         switch (state) {
-            case "WIFI_SSE":    return "Real-time link active · Wi-Fi SSE";
-            case "BT_RFCOMM":  return "Real-time link active · Bluetooth";
+            case "WIFI_SSE":    return "Real-time link active � Wi-Fi SSE";
+            case "BT_RFCOMM":  return "Real-time link active � Bluetooth";
             case "RECONNECTING": return "Reconnecting...";
             default:           return "Searching for Gateway...";
         }
     }
 
-    // ── Transport loop ────────────────────────────────────────────────────────
+    // �� Transport loop ��������������������������������������������������������
 
     private void startTransportLoop() {
-        new Thread(() -> {
+        transportThread = new Thread(() -> {
             while (running) {
                 String transPref = BridgeStore.getTransportPref(this);
 
@@ -162,10 +172,11 @@ public class ClientService extends Service {
                 setLinkState("RECONNECTING");
                 try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
             }
-        }, "client-transport").start();
+        }, "client-transport");
+        transportThread.start();
     }
 
-    // ── Wi-Fi SSE ─────────────────────────────────────────────────────────────
+    // �� Wi-Fi SSE �������������������������������������������������������������
 
     /** @return true if connected at least once */
     private boolean trySseTransport() {
@@ -191,8 +202,11 @@ public class ClientService extends Service {
             String nonce = UUID.randomUUID().toString();
             String sig   = HmacAuth.sign(secret, "GET", "/api/events", tsMs, nonce, new byte[0]);
 
-            URL url = new URL("http://" + ip + ":" + GatewayService.HTTP_PORT + "/api/events");
-            conn = (HttpURLConnection) url.openConnection();
+            URL url = new URL("https://" + ip + ":" + GatewayService.HTTP_PORT + "/api/events");
+            conn = (HttpURLConnection) GatewayTls.open(this, url);
+            activeConnection = conn;
+            if (!running) return false;
+            conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(25000);
             conn.setRequestProperty("Accept", "text/event-stream");
@@ -200,7 +214,7 @@ public class ClientService extends Service {
             conn.setRequestProperty("X-Bridge-Nonce", nonce);
             conn.setRequestProperty("X-Bridge-Sig",   sig);
 
-            if (conn.getResponseCode() == 200) {
+            if (conn.getResponseCode() == 200 && running) {
                 connectedOnce = true;
                 BridgeStore.sseConnected = true;
                 setLinkState("WIFI_SSE");
@@ -221,14 +235,15 @@ public class ClientService extends Service {
         } finally {
             BridgeStore.sseConnected = false;
             if (conn != null) conn.disconnect();
+            activeConnection = null;
         }
         return connectedOnce;
     }
 
-    // ── Bluetooth transport ───────────────────────────────────────────────────
+    // �� Bluetooth transport ���������������������������������������������������
 
     private void tryBluetoothTransport() {
-        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+        if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
                 != PackageManager.PERMISSION_GRANTED) return;
         BluetoothManager bm = (BluetoothManager) getSystemService(BLUETOOTH_SERVICE);
         if (bm == null) return;
@@ -243,30 +258,31 @@ public class ClientService extends Service {
         try { device = adapter.getRemoteDevice(mac); }
         catch (Exception e) { return; }
 
-        HmacAuth auth = new HmacAuth();
-
-        setLinkState("BT_RFCOMM");
-        BluetoothLink.connectAndRead(device, auth, secret, new BluetoothLink.EventCallback() {
+        bluetooth.connectAndRead(device, secret, new BluetoothLink.EventCallback() {
             @Override public void onEvent(String eventType, String payloadJson) {
+                if (!running) return;
+                if ("state".equals(eventType)) { activeBluetooth = bluetooth; setLinkState("BT_RFCOMM"); }
                 handleSseEvent(eventType, payloadJson);
             }
             @Override public void onDisconnected() {
+                if (activeBluetooth == bluetooth) activeBluetooth = null;
                 BridgeStore.addLog("BT transport disconnected");
             }
         });
     }
 
-    // ── Event handler ─────────────────────────────────────────────────────────
+    // �� Event handler ���������������������������������������������������������
 
     private void handleSseEvent(String type, String data) {
         try {
             JSONObject obj = new JSONObject(data);
             switch (type) {
                 case "state":
+                    BridgeStore.emitEvent("state", obj);
                     // Session epoch sync: if epoch changed, reset lastSeenSmsId
                     String newEpoch = obj.optString("sessionEpoch", "");
-                    String myEpoch  = BridgeStore.getSessionEpoch();
-                    if (!newEpoch.isEmpty() && !newEpoch.equals(myEpoch)) {
+                    if (!newEpoch.isEmpty() && !newEpoch.equals(gatewayEpoch)) {
+                        gatewayEpoch = newEpoch;
                         lastSeenSmsId = -1;
                         // Seed from state SMS array
                         JSONArray smsArr = obj.optJSONArray("sms");
@@ -285,14 +301,16 @@ public class ClientService extends Service {
                                      obj.optString("callerNumber", ""));
                     break;
                 case "call":
+                    BridgeStore.emitEvent("call", obj);
                     handleCallUpdate(obj.optString("callState", "IDLE"),
                                      obj.optString("callerNumber", ""));
                     break;
                 case "sms":
+                    BridgeStore.emitEvent("sms", obj);
                     handleNewSms(obj);
                     break;
                 case "sms_status":
-                    // No local action needed; MainActivity listens via BridgeStore.EventListener
+                    BridgeStore.emitEvent("sms_status", obj);
                     break;
                 case "telemetry":
                     // Forward to any BridgeStore listeners (e.g. MainActivity)
@@ -304,7 +322,7 @@ public class ClientService extends Service {
         } catch (Exception ignored) {}
     }
 
-    // ── Call handling ─────────────────────────────────────────────────────────
+    // �� Call handling ���������������������������������������������������������
 
     private void handleCallUpdate(String callState, String caller) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -382,7 +400,7 @@ public class ClientService extends Service {
                 .build());
     }
 
-    // ── SMS handling ──────────────────────────────────────────────────────────
+    // �� SMS handling ����������������������������������������������������������
 
     private void handleNewSms(JSONObject sms) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -426,6 +444,7 @@ public class ClientService extends Service {
         Intent openIntent = new Intent(this, MainActivity.class);
         PendingIntent pi  = PendingIntent.getActivity(this, notifId, openIntent, PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder nb = new Notification.Builder(this, CH_ALERTS)
+                .setVisibility(Notification.VISIBILITY_SECRET)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(new Notification.BigTextStyle().bigText(body))
@@ -445,7 +464,7 @@ public class ClientService extends Service {
         nm.notify(notifId, nb.build());
     }
 
-    // ── Network helpers ───────────────────────────────────────────────────────
+    // �� Network helpers �������������������������������������������������������
 
     private String getGatewayIpFromNetwork() {
         // Try ConnectivityManager (non-deprecated)

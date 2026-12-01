@@ -5,10 +5,10 @@ import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.util.Iterator;
+import java.util.HashSet;
+import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -25,7 +25,15 @@ public final class HmacAuth {
     private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-    private final ConcurrentHashMap<String, Long> seenNonces = new ConcurrentHashMap<String, Long>();
+    private static final class Stamp {
+        final String nonce;
+        final long timestamp;
+        Stamp(String nonce, long timestamp) { this.nonce = nonce; this.timestamp = timestamp; }
+    }
+
+    private final Set<String> seenNonces = new HashSet<>();
+    private final PriorityQueue<Stamp> byTimestamp =
+            new PriorityQueue<>((a, b) -> Long.compare(a.timestamp, b.timestamp));
 
     public static String generateSecretHex() {
         byte[] bytes = new byte[SECRET_BYTES];
@@ -125,34 +133,11 @@ public final class HmacAuth {
         }
 
         synchronized (seenNonces) {
-            long cutoff = minAllowed;
-            Iterator<Map.Entry<String, Long>> it = seenNonces.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<String, Long> entry = it.next();
-                if (entry.getValue() < cutoff) {
-                    it.remove();
-                }
+            while (!byTimestamp.isEmpty() && byTimestamp.peek().timestamp < minAllowed) {
+                seenNonces.remove(byTimestamp.remove().nonce);
             }
-
-            if (seenNonces.putIfAbsent(nonce, Long.valueOf(tsMs)) != null) {
-                return false;
-            }
-
-            while (seenNonces.size() > MAX_NONCE_CACHE) {
-                String oldestKey = null;
-                long oldestTs = Long.MAX_VALUE;
-                for (Map.Entry<String, Long> entry : seenNonces.entrySet()) {
-                    long entryTs = entry.getValue();
-                    if (entryTs < oldestTs) {
-                        oldestTs = entryTs;
-                        oldestKey = entry.getKey();
-                    }
-                }
-                if (oldestKey == null) {
-                    break;
-                }
-                seenNonces.remove(oldestKey);
-            }
+            if (seenNonces.size() >= MAX_NONCE_CACHE || !seenNonces.add(nonce)) return false;
+            byTimestamp.add(new Stamp(nonce, tsMs));
         }
         return true;
     }

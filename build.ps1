@@ -1,19 +1,34 @@
 [CmdletBinding()]
 param(
-    [switch]$RunTests
+    [switch]$RunTests,
+    [string]$Keystore = (Join-Path $PSScriptRoot "simbridge.keystore"),
+    [switch]$RequireExistingKeystore
 )
 
 $ErrorActionPreference = "Stop"
 
 $Root = $PSScriptRoot
-$Sdk = "$env:LOCALAPPDATA\Android\Sdk"
+$Sdk = if ($env:ANDROID_HOME) {
+    $env:ANDROID_HOME
+} elseif ($env:ANDROID_SDK_ROOT) {
+    $env:ANDROID_SDK_ROOT
+} else {
+    Join-Path $env:LOCALAPPDATA "Android\Sdk"
+}
 $BuildTools = "$Sdk\build-tools\36.1.0"
 $AndroidJar = "$Sdk\platforms\android-36\android.jar"
 $BuildDir = "$Root\build"
 $DistDir = "$Root\dist"
 
-if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
-New-Item -ItemType Directory -Force -Path "$BuildDir\res_flat", "$BuildDir\gen", "$BuildDir\classes", "$BuildDir\dex", $DistDir | Out-Null
+if (Test-Path $BuildDir) {
+    $resolvedBuild = Resolve-Path -LiteralPath $BuildDir
+    if ($resolvedBuild.ProviderPath -ne $BuildDir -or
+        ((Get-Item -LiteralPath $BuildDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to clean a redirected build directory."
+    }
+    Remove-Item -LiteralPath $BuildDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path "$BuildDir\gen", "$BuildDir\classes", "$BuildDir\dex", $DistDir | Out-Null
 
 if ($RunTests) {
     Write-Host "[TEST] Running host JVM unit tests..."
@@ -62,6 +77,9 @@ try {
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed with exit code $LASTEXITCODE" }
 
 Write-Host "[6/6] Signing APK..."
+if ($RequireExistingKeystore -and -not (Test-Path -LiteralPath $Keystore -PathType Leaf)) {
+    throw "Release keystore is missing."
+}
 $KsPass = $null
 if (-not [string]::IsNullOrEmpty($env:SIMBRIDGE_KS_PASS)) {
     $KsPass = $env:SIMBRIDGE_KS_PASS
@@ -92,17 +110,16 @@ if ([string]::IsNullOrEmpty($KsPass)) {
     exit 1
 }
 
-$Keystore = "$Root\simbridge.keystore"
 $hadEnvPass = Test-Path Env:SIMBRIDGE_KS_PASS
 $prevEnvPass = $env:SIMBRIDGE_KS_PASS
 $env:SIMBRIDGE_KS_PASS = $KsPass
 try {
-    if (-not (Test-Path $Keystore)) {
+    if (-not (Test-Path -LiteralPath $Keystore -PathType Leaf)) {
         & keytool -genkeypair -v -keystore $Keystore -alias simbridge -keyalg RSA -keysize 2048 -validity 10000 `
             -storepass:env SIMBRIDGE_KS_PASS -keypass:env SIMBRIDGE_KS_PASS -dname "CN=SimBridge, OU=Dev, O=Nisanth, L=Madurai, S=TN, C=IN"
         if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
     }
-    & "$BuildTools\apksigner.bat" sign --ks $Keystore --ks-pass "env:SIMBRIDGE_KS_PASS" --key-pass "env:SIMBRIDGE_KS_PASS" `
+    & "$BuildTools\apksigner.bat" sign --ks $Keystore --ks-key-alias simbridge --ks-pass "env:SIMBRIDGE_KS_PASS" --key-pass "env:SIMBRIDGE_KS_PASS" `
         --out "$DistDir\SimBridge.apk" "$BuildDir\aligned.apk"
     if ($LASTEXITCODE -ne 0) { throw "apksigner failed with exit code $LASTEXITCODE" }
 } finally {
@@ -112,5 +129,8 @@ try {
         Remove-Item Env:SIMBRIDGE_KS_PASS -ErrorAction SilentlyContinue
     }
 }
+
+& "$BuildTools\apksigner.bat" verify --verbose "$DistDir\SimBridge.apk"
+if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed with exit code $LASTEXITCODE" }
 
 Write-Host "BUILD SUCCESS: $DistDir\SimBridge.apk"

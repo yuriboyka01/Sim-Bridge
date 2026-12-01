@@ -1,7 +1,13 @@
-// SimBridge v3.1.0 Frontend
+// SimBridge frontend
 "use strict";
 
 let cfg = {};
+const timeFormatter = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+function displayTime(timestamp) {
+  const date = new Date(timestamp);
+  return Number.isFinite(date.getTime()) ? timeFormatter.format(date) : "";
+}
+
 let dialVal = "";
 let contactTarget = "dial";
 let speakerOn = false;
@@ -18,6 +24,7 @@ let cachedCallLogs = [];
 let cachedSims = [];
 let selectedSimSlot = -1;
 let smsFilter = "all";
+let smsThreadNumber = "";
 let missedOnly = false;
 let currentCallState = "IDLE";
 let currentCallerNum = "";
@@ -31,6 +38,10 @@ window.__onNativeResult = function(reqId, result) {
   if (!entry) return;
   _pending.delete(reqId);
   clearTimeout(entry.timer);
+  if (typeof result === "string") {
+    try { result = JSON.parse(result); }
+    catch (_) { result = { ok: false, error: "Invalid gateway response" }; }
+  }
   entry.resolve(result || { ok: false, error: "Empty response" });
 };
 
@@ -67,15 +78,13 @@ window.onBridgeEvent = function(type, payloadStr) {
     cachedSms = [obj, ...cachedSms.filter(s => s.id !== obj.id)].slice(0, 100);
     renderSmsFiltered();
   } else if (type === "sms_status") {
-    cachedSms = cachedSms.map(s => s.id === obj.id ? obj : s);
+    cachedSms = cachedSms.map(s => s.id === obj.id ? { ...s, ...obj } : s);
     renderSmsFiltered();
   } else if (type === "telemetry") {
     updateTelemetryBar(obj);
   } else if (type === "link") {
     updateTransportBadge(obj.state);
-    if (obj.state === "WIFI_SSE" || obj.state === "BT_RFCOMM") {
-      pollState(false);
-    }
+
   } else if (type === "log") {
     if (cfg.mode === "gateway") updateGatewayLogs();
   } else if (type === "state") {
@@ -112,13 +121,11 @@ function clAlias() { return cfg.clientAlias || "F29"; }
 // ---- CONFIG ----
 function loadConfig() {
   try { cfg = JSON.parse(Native.getConfig()); }
-  catch (e) { cfg = { mode: "client", pin: "2902", gatewayIp: "192.168.43.1", upiApp: "gpay" }; }
+  catch (e) { cfg = { mode: "client", pin: "", gatewayIp: "192.168.43.1", upiApp: "gpay" }; }
 
   document.getElementById("btnModeClient").textContent = clAlias();
   document.getElementById("btnModeGateway").textContent = gwAlias();
   document.getElementById("cfgIp").value = cfg.gatewayIp || "";
-  document.getElementById("cfgPin").value = cfg.pin || "2902";
-  document.getElementById("gwPin").value = cfg.pin || "2902";
   document.getElementById("cfgGwAlias").value = gwAlias();
   document.getElementById("cfgClientAlias").value = clAlias();
   document.getElementById("cfgTransport").value = cfg.transportPref || "auto";
@@ -171,7 +178,6 @@ function setupDelegatedListeners() {
     const row = e.target.closest("[data-dial]");
     if (!row) return;
     const num = row.dataset.dial;
-    if (cfg.confirmBeforeCall && !confirm("Call " + num + " via " + gwAlias() + "?")) return;
     dialNumber(num);
   });
 
@@ -180,7 +186,10 @@ function setupDelegatedListeners() {
     if (otp) {
       haptic("medium");
       Native.copyText(otp.dataset.copyOtp);
+      return;
     }
+    const address = e.target.closest("[data-sms-thread]");
+    if (address) setSmsThread(address.dataset.smsThread);
   });
 
   document.getElementById("upiHistoryList").addEventListener("click", e => {
@@ -262,11 +271,11 @@ function renderUpiHistory() {
     return;
   }
   box.innerHTML = upiHistory.slice(0, 8).map(h => {
-    const t = new Date(h.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const t = displayTime(h.ts);
     return `<div class="item" data-replay-uri="${esc(h.uri)}">
       <div style="min-width:0;">
         <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(h.pn)}</div>
-        <div class="mono" style="font-size:11px;color:var(--muted);">${t}${h.am ? " &middot; ₹" + esc(h.am) : ""}</div>
+        <div class="mono" style="font-size:11px;color:var(--muted);">${t}${h.am ? " &middot; ?" + esc(h.am) : ""}</div>
       </div>
       <span class="pill ok">Pay</span>
     </div>`;
@@ -284,7 +293,7 @@ function applyModeUi(mode) {
   document.getElementById("gatewayView").classList.toggle("hidden", isClient);
   if (!isClient) {
     document.getElementById("callBanner").classList.remove("show");
-    document.getElementById("telemetryBar").textContent = "Gateway Mode · SSE + HTTP :8765";
+    document.getElementById("telemetryBar").textContent = "Gateway Mode � SSE + HTTP :8765";
     updateGatewayStatusUi();
   }
 }
@@ -305,7 +314,41 @@ function setCallSub(sub) {
   document.getElementById("viewRecents").classList.toggle("hidden", sub !== "Recents");
 }
 
-function toggleCompose() { haptic("light"); document.getElementById("composeBox").classList.toggle("hidden"); }
+function setSmsThread(number) {
+  smsThreadNumber = number;
+  document.getElementById("smsThread").classList.toggle("hidden", !number);
+  document.getElementById("smsThreadNumber").textContent = number;
+  document.getElementById("smsFilters").classList.toggle("hidden", !!number);
+  renderSmsFiltered();
+}
+
+function smsAddressKey(address) {
+  return String(address || "").trim().replace(/[\s().-]/g, "");
+}
+
+function openSmsCompose(number) {
+  haptic("light");
+  const recipient = document.getElementById("smsTo");
+  const message = document.getElementById("smsBody");
+  document.getElementById("composeBox").classList.remove("hidden");
+  if (document.getElementById("btnSendSms").disabled) return;
+  if (message.value.trim() && smsAddressKey(recipient.value) !== smsAddressKey(number)) {
+    message.focus();
+    toast("Finish or clear your current draft first");
+    return;
+  }
+  recipient.value = number;
+  (number ? message : recipient).focus();
+}
+
+function composeNewSms() {
+  if (smsThreadNumber) setSmsThread("");
+  openSmsCompose("");
+}
+
+function replySms() { openSmsCompose(smsThreadNumber); }
+function closeSmsThread() { setSmsThread(""); }
+function closeSmsCompose() { document.getElementById("composeBox").classList.add("hidden"); }
 
 function pickUpiApp(app) { haptic("light"); selectedUpiApp = app; highlightUpiChip(app); saveAllConfig(); }
 function highlightUpiChip(app) {
@@ -356,10 +399,7 @@ function toggleConfirmCall() {
 
 function saveAllConfig() {
   const ip = document.getElementById("cfgIp").value.trim();
-  const pin = (cfg.mode === "gateway" ? document.getElementById("gwPin").value : document.getElementById("cfgPin").value).trim() || "2902";
-  document.getElementById("cfgPin").value = pin;
-  document.getElementById("gwPin").value = pin;
-  Native.saveConfig(cfg.mode, ip, pin, selectedUpiApp, cfg.autoPushUpi !== false, cfg.autoCopyOtp !== false, cfg.autoBootGateway !== false);
+  Native.saveConfig(cfg.mode, ip, "", selectedUpiApp, cfg.autoPushUpi !== false, cfg.autoCopyOtp !== false, cfg.autoBootGateway !== false);
 }
 
 function saveExtConfig() {
@@ -401,12 +441,11 @@ function autoDetectIp() {
   }
 }
 
-async function pairAndConnect() {
+async function pairAndConnect(token) {
   haptic("medium");
   saveAllConfig();
   saveExtConfig();
-  const pin = document.getElementById("cfgPin").value.trim() || "2902";
-  const r = await api("POST", "/api/pair", { pin });
+  const r = await api("POST", "/api/pair", { token });
   if (r.ok && r.secret) {
     // Store secret via reload or Native; wait - Gateway returns secret, Client needs to store it!
     toast("Paired! Syncing...");
@@ -484,7 +523,7 @@ function updateGatewayStatusUi() {
   setPermPill("pPhone", "Phone", cfg.phoneGranted);
   setPermPill("pOverlay", "Overlay", cfg.overlayGranted);
   setPermPill("pGwBt", "Bluetooth", cfg.btGranted);
-  renderGatewayPairingQr(ip, cfg.pin || "2902");
+
   updateGatewayLogs();
 }
 
@@ -495,9 +534,10 @@ function updateGatewayLogs() {
   } catch (e) {}
 }
 
-function renderGatewayPairingQr(ip, pin) {
-  const uri = "simbridge://pair?ip=" + encodeURIComponent(ip) + "&pin=" + encodeURIComponent(pin);
-  document.getElementById("gwPairingText").textContent = uri;
+function renderGatewayPairingQr() {
+  const uri = Native.newEnrollment();
+  if (!uri) return toast("Start the gateway on Wi-Fi first");
+  document.getElementById("gwPairingText").textContent = "Scan within two minutes. Each code pairs once.";
   const box = document.getElementById("gwPairingQr");
   try {
     box.innerHTML = makeQrSvg(uri, 148);
@@ -509,7 +549,7 @@ function renderGatewayPairingQr(ip, pin) {
 function setPermPill(id, label, ok) {
   const el = document.getElementById(id);
   if (!el) return;
-  el.textContent = label + (ok ? " ✓" : " · Missing");
+  el.textContent = label + (ok ? " V" : " � Missing");
   el.className = ok ? "pill ok" : "pill warn";
 }
 
@@ -531,7 +571,7 @@ function renderSimBars() {
     return;
   }
   const html = cachedSims.map(s =>
-    `<button class="sim-pill${selectedSimSlot === s.slotIndex ? " active" : ""}" onclick="selectSimSlot(${s.slotIndex})">SIM ${s.slotIndex + 1} · ${esc(s.carrierName || s.displayName || "SIM")}</button>`
+    `<button class="sim-pill${selectedSimSlot === s.slotIndex ? " active" : ""}" data-sim-slot="${Number(s.slotIndex)}">SIM ${Number(s.slotIndex) + 1} � ${esc(s.carrierName || s.displayName || "SIM")}</button>`
   ).join("");
   dialBar.innerHTML = html;
   smsBar.innerHTML = html;
@@ -560,7 +600,11 @@ function renderT9Matches() {
     tray.innerHTML = "";
     return;
   }
-  const matches = allContacts.filter(c => c.p.includes(q) || c.t9.includes(q)).slice(0, 3);
+  const matches = [];
+  for (const contact of allContacts) {
+    if (contact.p.includes(q) || contact.t9.includes(q)) matches.push(contact);
+    if (matches.length === 3) break;
+  }
   if (!matches.length) {
     tray.classList.add("hidden");
     tray.innerHTML = "";
@@ -591,7 +635,7 @@ window.onContactPicked = function(name, num) {
 };
 
 async function dialNumber(num) {
-  if (!num) return;
+  if (!num || (cfg.confirmBeforeCall && !confirm("Call " + num + " via " + gwAlias() + "?"))) return;
   haptic("heavy");
   const r = await api("POST", "/api/call/dial", { number: num, simSlot: selectedSimSlot });
   toast(r.ok ? ("Dialing " + num + " on " + gwAlias()) : ("Error: " + r.error));
@@ -604,36 +648,58 @@ async function rejectWithSms(text) {
   const r = await api("POST", "/api/call/reject_sms", { body: text });
   toast(r.ok ? "Rejected + SMS sent" : ("Error: " + r.error));
 }
+function updateSpeaker(on) {
+  speakerOn = on;
+  const button = document.getElementById("btnSpeaker");
+  button.classList.toggle("active", on);
+  button.setAttribute("aria-pressed", String(on));
+  button.textContent = on ? "Speaker on" : "Speaker off";
+}
+
 async function toggleSpeaker() {
   haptic("light");
-  speakerOn = !speakerOn;
-  const r = await api("POST", "/api/call/speaker", { on: speakerOn });
-  if (r.ok && typeof r.speakerOn === "boolean") speakerOn = r.speakerOn;
+  const button = document.getElementById("btnSpeaker");
+  if (button.disabled) return;
+  button.disabled = true;
+  const r = await api("POST", "/api/call/speaker", { on: !speakerOn });
+  button.disabled = false;
+  if (r.ok && typeof r.speakerOn === "boolean") updateSpeaker(r.speakerOn);
   toast(r.ok ? (gwAlias() + " Speaker " + (speakerOn ? "ON" : "OFF")) : ("Error: " + r.error));
 }
 
 async function sendSms() {
+  const button = document.getElementById("btnSendSms");
+  if (button.disabled) return;
   haptic("medium");
-  const to = document.getElementById("smsTo").value.trim();
-  const body = document.getElementById("smsBody").value.trim();
-  if (!to || !body) return toast("Enter recipient & text");
+  const recipient = document.getElementById("smsTo");
+  const message = document.getElementById("smsBody");
+  const draft = message.value;
+  const to = smsAddressKey(recipient.value);
+  const body = draft.trim();
+  if (!/^\+?\d+$/.test(to)) return toast("Enter a phone number");
+  if (!body) return toast("Enter a message");
+  button.disabled = true;
   const r = await api("POST", "/api/sms/send", { to, body, simSlot: selectedSimSlot });
+  button.disabled = false;
   if (r.ok) {
-    document.getElementById("smsBody").value = "";
-    document.getElementById("composeBox").classList.add("hidden");
-    toast("SMS sent via Jio SIM");
-  } else toast("SMS error: " + r.error);
+    if (smsAddressKey(recipient.value) === to && message.value === draft) {
+      message.value = "";
+      closeSmsCompose();
+    }
+    toast("SMS submitted to gateway");
+  } else if (r.error === "Request timeout") {
+    toast("SMS status unknown. Sync messages before sending again.");
+  } else {
+    toast("SMS error: " + r.error);
+  }
 }
 
 // ---- UPI + IN-APP QR SCANNER + STATIC QR SHEET ----
 function setUpiAmountParam(uri, amount) {
-  try {
-    const u = new URL(uri.replace(/^upi:\/\//i, "https://upi.local/"));
-    u.searchParams.set("am", amount);
-    return "upi://" + u.host + u.pathname + u.search;
-  } catch (e) {
-    return uri.replace(/([?&])am=[^&]*&?/i, "$1") + (uri.includes("?") ? "&" : "?") + "am=" + encodeURIComponent(amount);
-  }
+  const u = new URL(uri);
+  if (u.protocol.toLowerCase() !== "upi:" || u.hostname.toLowerCase() !== "pay") return "";
+  u.searchParams.set("am", amount);
+  return "upi://pay" + u.search;
 }
 
 window.onIncomingUpi = async function(uri) {
@@ -643,24 +709,25 @@ window.onIncomingUpi = async function(uri) {
   showTab("Upi");
   let pn = "UPI Merchant", am = "";
   try {
-    const u = new URL(uri.replace(/^upi:\/\//i, "https://upi.local/"));
+    const u = new URL(uri);
+    if (u.protocol.toLowerCase() !== "upi:" || u.hostname.toLowerCase() !== "pay") return toast("Invalid UPI payment link");
     pn = u.searchParams.get("pn") || u.searchParams.get("pa") || "UPI Merchant";
     am = u.searchParams.get("am") || "";
-  } catch (e) {}
+  } catch (e) { return toast("Invalid UPI payment link"); }
 
-  if (!am) {
+  if (!am || Number(am) === 0) {
     openQrSheet(uri, pn);
     return;
   }
 
   document.getElementById("pendingUpiBox").classList.remove("hidden");
   document.getElementById("pendingUpiRaw").textContent = uri;
-  document.getElementById("pendingUpiMeta").textContent = pn + " · ₹" + am;
+  document.getElementById("pendingUpiMeta").textContent = pn + " � ?" + am;
 
   if (cfg.autoPushUpi !== false) {
     const r = await api("POST", "/api/upi/pay", { uri, app: selectedUpiApp });
     if (r.ok) {
-      toast("Auto-pushed ₹" + am + " to " + gwAlias() + " · Enter PIN");
+      toast("Auto-pushed ?" + am + " to " + gwAlias() + " � Enter PIN");
       recordUpiHistory(uri, pn, am);
       clearPendingUpi();
     } else toast("Auto-push failed: " + r.error);
@@ -671,7 +738,7 @@ function openQrSheet(uri, payeeName) {
   sheetBaseUri = uri;
   sheetAmount = "";
   document.getElementById("sheetPayee").textContent = payeeName || "UPI Merchant";
-  document.getElementById("sheetAmt").textContent = "₹0";
+  document.getElementById("sheetAmt").textContent = "?0";
   document.getElementById("qrSheet").classList.remove("hidden");
 }
 
@@ -686,20 +753,18 @@ function sheetKey(k) {
   if (k === "del") sheetAmount = sheetAmount.slice(0, -1);
   else if (k === ".") { if (!sheetAmount.includes(".")) sheetAmount += sheetAmount ? "." : "0."; }
   else if (sheetAmount.length < 9) sheetAmount += k;
-  document.getElementById("sheetAmt").textContent = "₹" + (sheetAmount || "0");
+  document.getElementById("sheetAmt").textContent = "?" + (sheetAmount || "0");
 }
 
 async function confirmQrSheetPush() {
   haptic("heavy");
-  let finalUri = sheetBaseUri;
-  if (sheetAmount && parseFloat(sheetAmount) > 0) {
-    finalUri = setUpiAmountParam(sheetBaseUri, sheetAmount);
-  }
+  if (!(Number(sheetAmount) > 0)) return toast("Enter an amount above zero");
+  const finalUri = setUpiAmountParam(sheetBaseUri, sheetAmount);
   const r = await api("POST", "/api/upi/pay", { uri: finalUri, app: selectedUpiApp });
   if (r.ok) {
     const pn = document.getElementById("sheetPayee").textContent;
     recordUpiHistory(finalUri, pn, sheetAmount);
-    toast("Pushed" + (sheetAmount ? (" ₹" + sheetAmount) : "") + " to " + gwAlias() + " · Enter PIN");
+    toast("Pushed" + (sheetAmount ? (" ?" + sheetAmount) : "") + " to " + gwAlias() + " � Enter PIN");
     closeQrSheet();
   } else toast("Relay failed: " + r.error);
 }
@@ -710,7 +775,7 @@ async function pushPendingUpi() {
   const r = await api("POST", "/api/upi/pay", { uri: currentPendingUpi, app: selectedUpiApp });
   if (r.ok) {
     recordUpiHistory(currentPendingUpi, document.getElementById("pendingUpiMeta").textContent, "");
-    toast("Opened on " + gwAlias() + " · Enter PIN");
+    toast("Opened on " + gwAlias() + " � Enter PIN");
     clearPendingUpi();
   } else toast("Relay failed: " + r.error);
 }
@@ -735,36 +800,46 @@ async function pushManualUpi() {
   const r = await api("POST", "/api/upi/pay", { uri, app: selectedUpiApp });
   if (r.ok) {
     recordUpiHistory(uri, pn, am);
-    toast("Opened on " + gwAlias() + " · Enter PIN");
+    toast("Opened on " + gwAlias() + " � Enter PIN");
   } else toast("Error: " + r.error);
 }
 
 // ---- IN-APP LIVE QR SCANNER + SHARE IMAGE ----
 let _scanStream = null;
 let _scanRaf = null;
+let scanGeneration = 0;
+let lastScanAt = -Infinity;
 let _scanPurpose = "upi";
 
 async function openQrScanner(purpose) {
   haptic("medium");
+  closeQrScanner();
+  const generation = scanGeneration;
   _scanPurpose = purpose || "upi";
   document.getElementById("scannerTitle").textContent = _scanPurpose === "pair" ? "Scan Pairing QR" : "Scan UPI QR";
   document.getElementById("qrScannerModal").classList.remove("hidden");
 
   try {
-    _scanStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" } }
     });
     const video = document.getElementById("qrVideo");
-    video.srcObject = _scanStream;
+    if (generation !== scanGeneration) { stream.getTracks().forEach(track => track.stop()); return; }
+    _scanStream = stream;
+    video.srcObject = stream;
     await video.play();
-    scanLoop();
+    if (generation === scanGeneration) scanLoop();
   } catch (e) {
+    if (generation !== scanGeneration) return;
     closeQrScanner();
     toast("Grant Camera permission in Setup to scan QRs");
   }
 }
 
 function closeQrScanner() {
+  scanGeneration++;
+  lastScanAt = -Infinity;
+  document.getElementById("qrVideo").srcObject = null;
   if (_scanRaf) { cancelAnimationFrame(_scanRaf); _scanRaf = null; }
   if (_scanStream) {
     _scanStream.getTracks().forEach(t => t.stop());
@@ -777,9 +852,14 @@ function scanLoop() {
   const video = document.getElementById("qrVideo");
   const canvas = document.getElementById("qrCanvas");
   if (!_scanStream) return;
-  if (video.readyState === video.HAVE_ENOUGH_DATA && typeof jsQR === "function") {
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+  const now = performance.now();
+  if (now - lastScanAt >= 100 && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth && video.videoHeight && typeof jsQR === "function") {
+    lastScanAt = now;
+    const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+    const width = Math.max(1, Math.round(video.videoWidth * scale));
+    const height = Math.max(1, Math.round(video.videoHeight * scale));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext("2d");
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -816,11 +896,14 @@ function handleScannedQr(text) {
     try {
       const u = new URL(text.replace("simbridge://pair", "https://pair.local/"));
       const ip = u.searchParams.get("ip") || "";
-      const pin = u.searchParams.get("pin") || "";
+      const pin = u.searchParams.get("t") || "";
+      const key = u.searchParams.get("k") || "";
+      if (!/^[A-Za-z0-9_-]{43}$/.test(key) || !/^[A-Za-z0-9_-]{22}$/.test(pin) || !/^[0-9.]{7,15}$/.test(ip)) return toast("Generate a fresh gateway QR");
+      Native.trustGateway(key);
       if (ip) document.getElementById("cfgIp").value = ip;
-      if (pin) document.getElementById("cfgPin").value = pin;
+
       showTab("Setup");
-      pairAndConnect();
+      pairAndConnect(pin);
     } catch (e) { toast("Invalid pairing QR"); }
   } else if (text.toLowerCase().startsWith("upi://")) {
     onIncomingUpi(text);
@@ -832,14 +915,14 @@ function handleScannedQr(text) {
 // ---- STATE & RENDERING ----
 function signalBars(lvl) {
   if (lvl < 0) return "";
-  return ["▁", "▂", "▄", "▆", "█"].slice(0, Math.max(1, Math.min(4, lvl))).join("");
+  return ["?", "?", "�", "?", "�"].slice(0, Math.max(1, Math.min(4, lvl))).join("");
 }
 
 function updateTelemetryBar(t) {
-  const op = t.operator || "Jio";
+  const op = t.operator || "";
   const bars = signalBars(typeof t.signalLevel === "number" ? t.signalLevel : -1);
-  const batt = typeof t.battery === "number" && t.battery >= 0 ? (t.battery + "%" + (t.charging ? "⚡" : "")) : "";
-  document.getElementById("telemetryBar").textContent = [op, bars, batt].filter(Boolean).join(" · ") || "Connected";
+  const batt = typeof t.battery === "number" && t.battery >= 0 ? (t.battery + "%" + (t.charging ? "?" : "")) : "";
+  document.getElementById("telemetryBar").textContent = [op, bars, batt].filter(Boolean).join(" � ") || "Connected";
 }
 
 function updateTransportBadge(state) {
@@ -864,10 +947,10 @@ function applyFullState(r, showToast) {
   const tb = document.getElementById("telemetryBar");
   if (ok) {
     if (r.telemetry) updateTelemetryBar(r.telemetry);
-    st.textContent = "Connected · " + (r.device || gwAlias());
+    st.textContent = "Connected � " + (r.device || gwAlias());
     st.style.color = "#34D399";
     if (showToast) toast("Synced with " + (r.device || gwAlias()));
-    if (typeof r.speakerOn === "boolean") speakerOn = r.speakerOn;
+    if (typeof r.speakerOn === "boolean") updateSpeaker(r.speakerOn);
     if (Array.isArray(r.sims)) { cachedSims = r.sims; renderSimBars(); }
     renderCallBanner(r.callState, r.callerNumber);
     cachedSms = r.sms || [];
@@ -875,8 +958,8 @@ function applyFullState(r, showToast) {
     renderSmsFiltered();
     renderCallLogsFiltered();
   } else {
-    tb.textContent = "Offline · Link " + gwAlias() + " in Setup";
-    st.textContent = "Offline · " + ((r && r.error) || "Check Gateway");
+    tb.textContent = "Offline � Link " + gwAlias() + " in Setup";
+    st.textContent = "Offline � " + ((r && r.error) || "Check Gateway");
     st.style.color = "#FB7185";
     if (showToast) toast("Offline: " + ((r && r.error) || "Check IP/PIN"));
   }
@@ -922,12 +1005,12 @@ function renderCallLogsFiltered() {
     return;
   }
   box.innerHTML = list.map(c => {
-    const icon = c.type === "OUT" ? "↗" : (c.type === "MISSED" || c.type === "REJECTED" ? "✕" : "↙");
+    const icon = c.type === "OUT" ? "?" : (c.type === "MISSED" || c.type === "REJECTED" ? "?" : "?");
     const cls = c.type === "MISSED" || c.type === "REJECTED" ? "missed" : (c.type === "IN" ? "in" : "");
-    const t = new Date(c.date).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const t = displayTime(c.date);
     const d = fmtDur(c.duration);
     const title = c.name ? esc(c.name) : esc(c.number);
-    const sub = [c.name ? esc(c.number) : "", t, d].filter(Boolean).join(" · ");
+    const sub = [c.name ? esc(c.number) : "", t, d].filter(Boolean).join(" � ");
     return `<div class="item" data-dial="${esc(c.number)}">
       <div style="display:flex;align-items:center;gap:12px;min-width:0;">
         <div class="avatar ${cls}">${icon}</div>
@@ -953,6 +1036,7 @@ function setSmsFilter(cat) {
 function renderSmsFiltered() {
   const q = (document.getElementById("smsSearch").value || "").toLowerCase();
   const list = cachedSms.filter(m => {
+    if (smsThreadNumber) return smsAddressKey(m.from) === smsAddressKey(smsThreadNumber);
     if (smsFilter !== "all" && m.category !== smsFilter) return false;
     if (q && !(m.from || "").toLowerCase().includes(q) && !(m.body || "").toLowerCase().includes(q)) return false;
     return true;
@@ -963,19 +1047,23 @@ function renderSmsFiltered() {
     return;
   }
   box.innerHTML = list.map(m => {
-    const t = new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const t = displayTime(m.ts);
     const dirCls = m.direction === "out" ? "out" : "in";
     const statusBadge = m.direction === "out"
-      ? `<span class="sms-status ${esc(m.status)}">${m.status === "sent" ? "✓✓ Sent" : (m.status === "failed" ? "✕ Failed" : "… Sending")}</span>`
+      ? `<span class="sms-status ${esc(m.status)}">${m.status === "sent" ? "Sent" : (m.status === "failed" ? "Failed" : "Sending")}</span>`
       : "";
     const txnHtml = m.txnBadge ? `<span class="txn-badge">${esc(m.txnBadge)}</span>` : "";
+    const address = esc(m.from);
+    const addressHtml = !smsThreadNumber && /^\+?\d+$/.test(smsAddressKey(m.from))
+      ? `<button class="sms-address" data-sms-thread="${address}" aria-label="Conversation with ${address}">${address}</button>`
+      : `<span class="sms-address">${address}</span>`;
     const otpHtml = m.otp ? `<div class="otp-pill mono" data-copy-otp="${esc(m.otp)}">Copy ${esc(m.otp)}</div>` : "";
     return `<div class="sms-item ${dirCls}">
       <div class="sms-meta">
-        <span style="font-size:13px;font-weight:700;color:var(--text);">${esc(m.from)}</span>
+        ${addressHtml}
         <span style="font-size:11px;color:var(--dim);">${t} ${statusBadge}</span>
       </div>
-      <div style="font-size:13px;color:#B4BED4;line-height:1.5;user-select:text;word-break:break-word;">${esc(m.body)}</div>
+      <div class="sms-body">${esc(m.body)}</div>
       ${txnHtml}${otpHtml}
     </div>`;
   }).join("");
@@ -1128,6 +1216,48 @@ function makeQrSvg(text, size) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges" fill="#000">${rects}</svg>`;
 }
 
+// Bind only controls in the packaged document, before rendering any peer data.
+function bindControls() {
+  const actions = {
+    addDigit, answerCall, autoDetectIp, clearPendingUpi, closeQrScanner,
+    closeQrSheet, confirmQrSheetPush, delDigit, dialNow, endCall,
+    findM02, openQrScanner, pairAndConnect, pickContact, pickContactForSms,
+    pickUpiApp, pinCurrentPayee, pollState, pushManualUpi, pushPendingUpi,
+    renderGatewayPairingQr, refreshBtDevices, rejectWithSms, renderCallLogsFiltered, renderSmsFiltered, saveAllConfig,
+    saveExtConfig, sendSms, setCallForward, setCallSub, setMode,
+    closeSmsCompose, closeSmsThread, composeNewSms, replySms, setSmsFilter, sheetKey, showTab,
+    toggleAutoBootClient, toggleAutoBootGateway,
+    toggleAutoCopyOtp, toggleAutoPush, toggleClientSync, toggleConfirmCall,
+    toggleGateway, toggleMissedFilter, toggleSpeaker,
+    openOverlaySettings: () => Native.openOverlaySettings(),
+    requestBatteryOptimizationExemption: () => Native.requestBatteryOptimizationExemption(),
+    requestClientPermissions: () => Native.requestClientPermissions(),
+    requestGatewayPermissions: () => Native.requestGatewayPermissions(),
+  };
+  for (const [event, attribute] of [["click", "data-action"], ["input", "data-input-action"], ["change", "data-change-action"]]) {
+    for (const element of document.querySelectorAll("[" + attribute + "]")) {
+      const action = actions[element.getAttribute(attribute)];
+      const arg = element.getAttribute("data-arg");
+      element.addEventListener(event, () => action(arg === "true" ? true : arg === "false" ? false : arg));
+    }
+  }
+  for (const element of document.querySelectorAll("[data-hold]")) {
+    element.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      if (element.getAttribute("data-hold") === "clear") clearDial();
+      else addDigit("+");
+    });
+  }
+  for (const id of ["simBarDial", "simBarSms"]) {
+    const bar = document.getElementById(id);
+    bar.addEventListener("click", event => {
+      const button = event.target.closest("[data-sim-slot]");
+      if (button) selectSimSlot(Number(button.dataset.simSlot));
+    });
+  }
+}
+
 // ---- BOOTSTRAP ----
+bindControls();
 loadConfig();
 pollState(false);
