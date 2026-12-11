@@ -21,9 +21,7 @@ import android.os.IBinder;
 import com.nisanth.simbridge.core.HmacAuth;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.io.BufferedReader;
 import java.io.DataOutputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -39,16 +37,20 @@ public class ClientService extends Service {
 
     private volatile boolean running        = false;
     private String gatewayEpoch = "";
+    private long gatewayRevision = -1;
     private volatile long    lastSeenSmsId  = -1;
     private volatile String  lastCallState  = "IDLE";
+    private String ringingNumber = "";
     private volatile boolean wasRinging     = false;
     private volatile boolean wasAnswered    = false;
 
     // Transport state
     static volatile BluetoothLink activeBluetooth;
+    private static volatile ClientService activeService;
     private final BluetoothLink bluetooth = new BluetoothLink();
     private volatile HttpURLConnection activeConnection;
     private Thread transportThread;
+    private java.util.concurrent.ScheduledExecutorService enrollmentRecovery;
     private volatile String linkState = "OFFLINE"; // "WIFI_SSE" | "BT_RFCOMM" | "RECONNECTING" | "OFFLINE"
 
     @Override
@@ -58,6 +60,10 @@ public class ClientService extends Service {
             BridgeStore.clientRunning = true;
             setupChannels();
             startForegroundNotif("Connecting...");
+            activeService = this;
+            enrollmentRecovery = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+            enrollmentRecovery.scheduleWithFixedDelay(() -> GatewayRpc.recoverEnrollment(this), 0, 10,
+                    java.util.concurrent.TimeUnit.SECONDS);
             startTransportLoop();
         }
         return START_STICKY;
@@ -66,6 +72,8 @@ public class ClientService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        if (activeService == this) activeService = null;
+        if (enrollmentRecovery != null) enrollmentRecovery.shutdownNow();
         if (activeBluetooth == bluetooth) activeBluetooth = null;
         bluetooth.stop();
         if (transportThread != null) transportThread.interrupt();
@@ -78,9 +86,23 @@ public class ClientService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        stopSelf();
+    }
+
+    @Override
     public IBinder onBind(Intent intent) { return null; }
 
-    // �� Notification ����������������������������������������������������������
+    static void refreshTransport() {
+        ClientService service = activeService;
+        if (service == null) return;
+        if (activeBluetooth == service.bluetooth) activeBluetooth = null;
+        service.bluetooth.disconnectPeer();
+        HttpURLConnection connection = service.activeConnection;
+        if (connection != null) connection.disconnect();
+    }
+
+    // ── Notification ──────────────────────────────────────────────────────────
 
     private void setupChannels() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -104,9 +126,12 @@ public class ClientService extends Service {
                 .setOngoing(true)
                 .build();
         if (Build.VERSION.SDK_INT >= 30) {
-            startForeground(NOTIF_ID, notif,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+            if (Build.VERSION.SDK_INT < 31 || checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+                    == PackageManager.PERMISSION_GRANTED) {
+                fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+            }
+            startForeground(NOTIF_ID, notif, fgsType);
         } else if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
@@ -141,14 +166,14 @@ public class ClientService extends Service {
 
     private String stateLine(String state) {
         switch (state) {
-            case "WIFI_SSE":    return "Real-time link active � Wi-Fi SSE";
-            case "BT_RFCOMM":  return "Real-time link active � Bluetooth";
+            case "WIFI_SSE":    return "Real-time link active \u2022 Wi-Fi SSE";
+            case "BT_RFCOMM":  return "Real-time link active \u2022 Bluetooth";
             case "RECONNECTING": return "Reconnecting...";
             default:           return "Searching for Gateway...";
         }
     }
 
-    // �� Transport loop ��������������������������������������������������������
+    // ── Transport loop ────────────────────────────────────────────────────────
 
     private void startTransportLoop() {
         transportThread = new Thread(() -> {
@@ -176,23 +201,12 @@ public class ClientService extends Service {
         transportThread.start();
     }
 
-    // �� Wi-Fi SSE �������������������������������������������������������������
+    // ── Wi-Fi SSE ─────────────────────────────────────────────────────────────
 
     /** @return true if connected at least once */
     private boolean trySseTransport() {
-        String ip     = BridgeStore.getGatewayIp(this);
-        String secret = BridgeStore.getPairingSecret(this);
-        if (ip.isEmpty() || secret.isEmpty()) {
-            // Auto-discover
-            String discovered = DiscoveryHelper.receiveBeacon(GatewayService.UDP_PORT, 2200);
-            if (discovered == null) discovered = getGatewayIpFromNetwork();
-            if (discovered != null && !discovered.isEmpty()) {
-                BridgeStore.setGatewayIp(this, discovered);
-                ip = discovered;
-            }
-            if (ip.isEmpty()) return false;
-            if (secret.isEmpty()) return false; // Not paired yet
-        }
+        BridgeStore.Peer peer = BridgeStore.getPeer(this);
+        if (!peer.isPaired()) return false;
 
         HttpURLConnection conn = null;
         boolean connectedOnce = false;
@@ -200,10 +214,11 @@ public class ClientService extends Service {
             // Build HMAC-signed SSE request
             long   tsMs  = System.currentTimeMillis();
             String nonce = UUID.randomUUID().toString();
-            String sig   = HmacAuth.sign(secret, "GET", "/api/events", tsMs, nonce, new byte[0]);
+            if (!DiscoveryHelper.isIpv4(peer.ip)) throw new java.io.IOException("No verified gateway address");
+            String sig   = HmacAuth.sign(peer.secret, "GET", "/api/events", tsMs, nonce, new byte[0]);
 
-            URL url = new URL("https://" + ip + ":" + GatewayService.HTTP_PORT + "/api/events");
-            conn = (HttpURLConnection) GatewayTls.open(this, url);
+            URL url = new URL("https://" + peer.ip + ":" + GatewayService.HTTP_PORT + "/api/events");
+            conn = com.nisanth.simbridge.core.PinnedHttps.open(url, peer.pin);
             activeConnection = conn;
             if (!running) return false;
             conn.setInstanceFollowRedirects(false);
@@ -218,29 +233,46 @@ public class ClientService extends Service {
                 connectedOnce = true;
                 BridgeStore.sseConnected = true;
                 setLinkState("WIFI_SSE");
-                BufferedReader br = new BufferedReader(
-                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
-                String eventType = "message";
-                String line;
-                while (running && (line = br.readLine()) != null) {
-                    if (line.startsWith("event:")) {
-                        eventType = line.substring(6).trim();
-                    } else if (line.startsWith("data:")) {
-                        String data = line.substring(5).trim();
-                        handleSseEvent(eventType, data);
+                try (java.io.InputStream input = new java.io.BufferedInputStream(conn.getInputStream())) {
+                    String eventType = "message";
+                    String line;
+                    while (running && (line = readEventLine(input)) != null) {
+                        if (!peer.secret.equals(BridgeStore.getPeer(this).secret)) break;
+                        if (line.startsWith("event:")) {
+                            eventType = line.substring(6).trim();
+                        } else if (line.startsWith("data:")) {
+                            handleSseEvent(eventType, line.substring(5).trim());
+                        }
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            if (running) BridgeStore.addLog("SSE err: " + e.getMessage());
         } finally {
             BridgeStore.sseConnected = false;
             if (conn != null) conn.disconnect();
             activeConnection = null;
         }
+        if (!connectedOnce && running) {
+            String discovered = DiscoveryHelper.verifiedAddress(this, peer);
+            if (running && discovered != null && !discovered.equals(peer.ip)) {
+                BridgeStore.updateVerifiedAddress(this, peer, discovered);
+            }
+        }
         return connectedOnce;
     }
 
-    // �� Bluetooth transport ���������������������������������������������������
+    private static String readEventLine(java.io.InputStream input) throws java.io.IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        for (int c = input.read(); c >= 0; c = input.read()) {
+            if (c == '\n') return bytes.toString("UTF-8");
+            if (bytes.size() >= 2 * 1024 * 1024) throw new java.io.IOException("Gateway event exceeds limit");
+            bytes.write(c);
+        }
+        return null;
+    }
+
+    // ── Bluetooth transport ───────────────────────────────────────────────────
 
     private void tryBluetoothTransport() {
         if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
@@ -251,16 +283,16 @@ public class ClientService extends Service {
         if (adapter == null || !adapter.isEnabled()) return;
 
         String mac    = BridgeStore.getBluetoothMac(this);
-        String secret = BridgeStore.getPairingSecret(this);
-        if (mac.isEmpty() || secret.isEmpty()) return;
+        BridgeStore.Peer enrolled = BridgeStore.getPeer(this);
+        if (mac.isEmpty() || !enrolled.isPaired()) return;
 
         BluetoothDevice device;
         try { device = adapter.getRemoteDevice(mac); }
         catch (Exception e) { return; }
 
-        bluetooth.connectAndRead(device, secret, new BluetoothLink.EventCallback() {
+        bluetooth.connectAndRead(device, enrolled.secret, new BluetoothLink.EventCallback() {
             @Override public void onEvent(String eventType, String payloadJson) {
-                if (!running) return;
+                if (!running || !enrolled.secret.equals(BridgeStore.getPeer(ClientService.this).secret)) return;
                 if ("state".equals(eventType)) { activeBluetooth = bluetooth; setLinkState("BT_RFCOMM"); }
                 handleSseEvent(eventType, payloadJson);
             }
@@ -271,31 +303,30 @@ public class ClientService extends Service {
         });
     }
 
-    // �� Event handler ���������������������������������������������������������
+    // ── Event handler ─────────────────────────────────────────────────────────
 
     private void handleSseEvent(String type, String data) {
         try {
             JSONObject obj = new JSONObject(data);
+            String epoch = obj.optString("sessionEpoch");
+            long revision = obj.optLong("revision", -1);
+            if (!"state".equals(type) && revision >= 0) {
+                if (!gatewayEpoch.equals(epoch) || revision <= gatewayRevision) return;
+                gatewayRevision = revision;
+            }
             switch (type) {
                 case "state":
+                    if (gatewayEpoch.equals(epoch) && revision >= 0 && revision < gatewayRevision) return;
                     BridgeStore.emitEvent("state", obj);
-                    // Session epoch sync: if epoch changed, reset lastSeenSmsId
-                    String newEpoch = obj.optString("sessionEpoch", "");
-                    if (!newEpoch.isEmpty() && !newEpoch.equals(gatewayEpoch)) {
-                        gatewayEpoch = newEpoch;
+                    if (!epoch.equals(gatewayEpoch)) {
+                        gatewayEpoch = epoch;
                         lastSeenSmsId = -1;
-                        // Seed from state SMS array
-                        JSONArray smsArr = obj.optJSONArray("sms");
-                        if (smsArr != null && smsArr.length() > 0) {
-                            JSONObject newest = smsArr.optJSONObject(0);
-                            if (newest != null) lastSeenSmsId = newest.optLong("id", -1);
-                        }
-                    } else if (lastSeenSmsId == -1) {
-                        JSONArray smsArr = obj.optJSONArray("sms");
-                        if (smsArr != null && smsArr.length() > 0) {
-                            JSONObject newest = smsArr.optJSONObject(0);
-                            if (newest != null) lastSeenSmsId = newest.optLong("id", -1);
-                        }
+                    }
+                    gatewayRevision = revision;
+                    JSONArray snapshot = obj.optJSONArray("sms");
+                    if (snapshot != null) for (int i = 0; i < snapshot.length(); i++) {
+                        JSONObject item = snapshot.optJSONObject(i);
+                        if (item != null) lastSeenSmsId = Math.max(lastSeenSmsId, item.optLong("id", -1));
                     }
                     handleCallUpdate(obj.optString("callState", "IDLE"),
                                      obj.optString("callerNumber", ""));
@@ -312,6 +343,9 @@ public class ClientService extends Service {
                 case "sms_status":
                     BridgeStore.emitEvent("sms_status", obj);
                     break;
+                case "speaker":
+                    BridgeStore.emitEvent("speaker", obj);
+                    break;
                 case "telemetry":
                     // Forward to any BridgeStore listeners (e.g. MainActivity)
                     BridgeStore.emitEvent("telemetry", obj);
@@ -322,7 +356,7 @@ public class ClientService extends Service {
         } catch (Exception ignored) {}
     }
 
-    // �� Call handling ���������������������������������������������������������
+    // ── Call handling ─────────────────────────────────────────────────────────
 
     private void handleCallUpdate(String callState, String caller) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -333,6 +367,11 @@ public class ClientService extends Service {
         String displayCaller = (resolved != null && !resolved.isEmpty()) ? resolved
                 : (caller == null || caller.isEmpty()) ? "Unknown Number" : caller;
 
+        if ("RINGING".equals(callState)) {
+            if (!"RINGING".equals(lastCallState)) ringingNumber = "";
+            String normalized = com.nisanth.simbridge.core.ContactNormalizer.normalize(caller);
+            if (!normalized.isEmpty()) ringingNumber = normalized;
+        }
         if ("RINGING".equals(callState) && !"RINGING".equals(lastCallState)) {
             wasRinging  = true;
             wasAnswered = false;
@@ -351,7 +390,7 @@ public class ClientService extends Service {
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
             Notification n = new Notification.Builder(this, CH_ALERTS)
-                    .setContentTitle("Incoming Jio Call \u2022 " + displayCaller)
+                    .setContentTitle("Incoming call \u2022 " + displayCaller)
                     .setContentText("Answer or reject from your " + BridgeStore.getClientAlias(this))
                     .setSmallIcon(android.R.drawable.sym_call_incoming)
                     .setContentIntent(pi)
@@ -370,8 +409,11 @@ public class ClientService extends Service {
             nm.cancel(201);
             // Missed call: was ringing but never answered
             if (wasRinging && !wasAnswered) {
-                postMissedCallNotif(nm, displayCaller, caller);
+                String missedName = ContactResolver.resolve(this, ringingNumber);
+                postMissedCallNotif(nm, missedName != null ? missedName
+                        : ringingNumber.isEmpty() ? "Unknown number" : ringingNumber, ringingNumber);
             }
+            ringingNumber = "";
             wasRinging  = false;
             wasAnswered = false;
         }
@@ -383,26 +425,27 @@ public class ClientService extends Service {
         Intent openIntent = new Intent(this, MainActivity.class);
         PendingIntent pi  = PendingIntent.getActivity(this, 30, openIntent, PendingIntent.FLAG_IMMUTABLE);
 
-        // "Call Back" action
-        Intent cbIntent = new Intent(this, CallActionReceiver.class);
-        cbIntent.setAction(CallActionReceiver.ACTION_CALL_BACK);
-        cbIntent.putExtra("number", rawNumber == null ? "" : rawNumber);
-        PendingIntent cbPi = PendingIntent.getBroadcast(this, 31, cbIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        nm.notify(202, new Notification.Builder(this, CH_ALERTS)
-                .setContentTitle("Missed Jio Call \u2022 " + displayCaller)
+        Notification.Builder notification = new Notification.Builder(this, CH_ALERTS)
+                .setContentTitle("Missed call \u2022 " + displayCaller)
                 .setContentText("Tap to open SimBridge")
                 .setSmallIcon(android.R.drawable.stat_notify_missed_call)
                 .setContentIntent(pi)
-                .addAction(new Notification.Action.Builder(null, "Call Back", cbPi).build())
-                .setAutoCancel(true)
-                .build());
+                .setAutoCancel(true);
+        if (!rawNumber.isEmpty()) {
+            Intent cbIntent = new Intent(this, CallActionReceiver.class)
+                    .setAction(CallActionReceiver.ACTION_CALL_BACK)
+                    .putExtra("number", rawNumber);
+            PendingIntent cbPi = PendingIntent.getBroadcast(this, 31, cbIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            notification.addAction(new Notification.Action.Builder(null, "Call Back", cbPi).build());
+        }
+        nm.notify(202, notification.build());
     }
 
-    // �� SMS handling ����������������������������������������������������������
+    // ── SMS handling ──────────────────────────────────────────────────────────
 
     private void handleNewSms(JSONObject sms) {
+        if ("out".equals(sms.optString("direction"))) return;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         long id = sms.optLong("id", -1);
@@ -418,22 +461,19 @@ public class ClientService extends Service {
         String resolved = ContactResolver.resolve(this, from);
         String dispFrom = (resolved != null && !resolved.isEmpty()) ? resolved : from;
 
-        String title = otp.isEmpty() ? ("SMS \u2022 " + dispFrom) : ("OTP " + otp + " \u2022 " + dispFrom);
+        String title = otp.isEmpty() ? ("SMS \u2022 " + dispFrom) : ("OTP received \u2022 " + dispFrom);
 
         // Auto-copy OTP
         if (!otp.isEmpty() && BridgeStore.getAutoCopyOtp(this)) {
             if (BridgeStore.mainActivityForeground) {
                 // Direct clipboard write (app is foreground)
                 try {
-                    android.content.ClipboardManager cm =
-                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    if (cm != null) cm.setPrimaryClip(
-                            android.content.ClipData.newPlainText("SimBridge OTP", otp));
+                    SensitiveClipboard.copy(this, otp);
                 } catch (Exception ignored) {}
-            } else {
-                // Android 10+: use trampoline activity
+            } else if (android.provider.Settings.canDrawOverlays(this)) {
+                // Android 10+: background activity launch requires overlay permission
                 Intent trampoline = new Intent(this, ClipboardTrampolineActivity.class);
-                trampoline.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                trampoline.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
                 trampoline.putExtra(ClipboardTrampolineActivity.EXTRA_OTP, otp);
                 trampoline.putExtra(ClipboardTrampolineActivity.EXTRA_NOTIF_ID, notifId);
                 try { startActivity(trampoline); } catch (Exception ignored) {}
@@ -453,23 +493,19 @@ public class ClientService extends Service {
                 .setAutoCancel(true);
 
         if (!otp.isEmpty()) {
-            Intent copyIntent = new Intent(this, OtpCopyReceiver.class);
-            copyIntent.putExtra(OtpCopyReceiver.EXTRA_OTP, otp);
-            copyIntent.putExtra(OtpCopyReceiver.EXTRA_NOTIF_ID, notifId);
-            PendingIntent copyPi = PendingIntent.getBroadcast(this, notifId + 500, copyIntent,
+            // Direct Activity PendingIntent avoids Android 12+ notification trampoline block
+            Intent copyIntent = new Intent(this, ClipboardTrampolineActivity.class);
+            copyIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            copyIntent.putExtra(ClipboardTrampolineActivity.EXTRA_OTP, otp);
+            copyIntent.putExtra(ClipboardTrampolineActivity.EXTRA_NOTIF_ID, notifId);
+            PendingIntent copyPi = PendingIntent.getActivity(this, notifId + 500, copyIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            nb.addAction(new Notification.Action.Builder(null, "Copy " + otp, copyPi).build());
+            nb.addAction(new Notification.Action.Builder(null, "Copy OTP", copyPi).build());
         }
 
         nm.notify(notifId, nb.build());
     }
 
-    // �� Network helpers �������������������������������������������������������
+    // ── Network helpers ───────────────────────────────────────────────────────
 
-    private String getGatewayIpFromNetwork() {
-        // Try ConnectivityManager (non-deprecated)
-        String ip = DiscoveryHelper.getGatewayIpFromNetwork(this);
-        if (ip != null) return ip;
-        return null;
-    }
 }

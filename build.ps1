@@ -2,7 +2,8 @@
 param(
     [switch]$RunTests,
     [string]$Keystore = (Join-Path $PSScriptRoot "simbridge.keystore"),
-    [switch]$RequireExistingKeystore
+    [switch]$RequireExistingKeystore,
+    [switch]$Unsigned
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,8 +61,10 @@ $JavaFiles = Get-ChildItem -Recurse -Path "$Root\src", "$BuildDir\gen" -Filter "
 if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
 
 Write-Host "[4/6] Converting bytecode to DEX with d8..."
-$ClassFiles = Get-ChildItem -Recurse -Path "$BuildDir\classes" -Filter "*.class" | ForEach-Object { $_.FullName }
-& "$BuildTools\d8.bat" --min-api 26 --lib $AndroidJar --output "$BuildDir\dex" $ClassFiles
+$ClassesJar = Join-Path $BuildDir 'classes.jar'
+& jar --create --file $ClassesJar -C "$BuildDir\classes" .
+if ($LASTEXITCODE -ne 0) { throw "jar failed with exit code $LASTEXITCODE" }
+& "$BuildTools\d8.bat" --min-api 26 --lib $AndroidJar --output "$BuildDir\dex" $ClassesJar
 if ($LASTEXITCODE -ne 0) { throw "d8 failed with exit code $LASTEXITCODE" }
 
 Write-Host "[5/6] Packaging DEX into APK and aligning..."
@@ -75,6 +78,12 @@ try {
 
 & "$BuildTools\zipalign.exe" -f -p 4 "$BuildDir\unaligned.apk" "$BuildDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed with exit code $LASTEXITCODE" }
+
+if ($Unsigned) {
+    Copy-Item -LiteralPath "$BuildDir\aligned.apk" -Destination "$DistDir\SimBridge-unsigned.apk"
+    Write-Host "BUILD SUCCESS: $DistDir\SimBridge-unsigned.apk"
+    return
+}
 
 Write-Host "[6/6] Signing APK..."
 if ($RequireExistingKeystore -and -not (Test-Path -LiteralPath $Keystore -PathType Leaf)) {

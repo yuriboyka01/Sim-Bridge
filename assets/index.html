@@ -231,6 +231,7 @@
         <div class="row" style="margin-bottom:10px;">
           <button class="btn btn-accent btn-sm" data-action="autoDetectIp">Auto-Detect IP</button>
           <button class="btn btn-sm" data-action="openQrScanner" data-arg="pair">Scan Pairing QR</button>
+          <button id="discardPairing" class="btn btn-sm hidden" data-action="discardPendingPairing">Discard pending pairing</button>
         </div>
         <input id="cfgIp" class="mono" placeholder="Gateway IP (e.g. 192.168.43.1)" />
         <div class="row" style="margin-bottom:10px;">
@@ -272,7 +273,7 @@
             <div style="font-size:13px;font-weight:600;">Auto-Copy OTP to Clipboard</div>
             <div style="font-size:11px;color:var(--muted);">Copy incoming OTPs automatically</div>
           </div>
-          <div id="autoCopyOtpSwitch" class="switch on"></div>
+          <div id="autoCopyOtpSwitch" class="switch"></div>
         </div>
         <div class="toggle-row" data-action="toggleAutoBootClient">
           <div>

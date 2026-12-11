@@ -1042,10 +1042,11 @@ export class MockDocument {
 export function createStatefulNativeStub(options = {}) {
   const initialConfig = {
     mode: "client",
-    pin: "2902",
     gatewayIp: "192.168.43.1",
-    gatewayPort: 8765,
-    pairingSecret: "",
+    hasPairingSecret: false,
+    pairingPending: false,
+    gatewayReady: false,
+    gatewayRunning: false,
     bluetoothMac: "AA:BB:CC:DD:EE:FF",
     transportPref: "auto",
     clientAlias: "Pixel 8",
@@ -1054,7 +1055,7 @@ export function createStatefulNativeStub(options = {}) {
     confirmBeforeCall: false,
     upiApp: "gpay",
     autoPushUpi: true,
-    autoCopyOtp: true,
+    autoCopyOtp: false,
     autoBootGateway: true,
     autoBootClient: false,
     linkState: "OFFLINE",
@@ -1063,8 +1064,8 @@ export function createStatefulNativeStub(options = {}) {
     cameraGranted: true,
     btGranted: true,
     pairedBtDevices: [
-      { name: "Work SIM (M02)", mac: "AA:BB:CC:DD:EE:FF" },
-      { name: "Backup Phone", mac: "11:22:33:44:55:66" },
+      { name: "Work SIM", address: "AA:BB:CC:DD:EE:FF" },
+      { name: "Backup Phone", address: "11:22:33:44:55:66" },
     ],
     localIp: "192.168.43.1",
     ...(options.config || {}),
@@ -1075,8 +1076,8 @@ export function createStatefulNativeStub(options = {}) {
     pinnedPayees: options.pinnedPayees ? [...options.pinnedPayees] : [],
     upiHistory: options.upiHistory ? [...options.upiHistory] : [],
     contacts: options.contacts ? [...options.contacts] : [
-      { name: "Alice Rao", number: "+91 98765-43210" },
-      { name: "Bob Verma", number: "09811122334" },
+      { n: "Alice Rao", p: "+919876543210" },
+      { n: "Bob Verma", p: "09811122334" },
     ],
     gatewayLogs: options.gatewayLogs ? [...options.gatewayLogs] : ["Gateway ready"],
     calls: [],
@@ -1087,6 +1088,7 @@ export function createStatefulNativeStub(options = {}) {
     delayMs: options.delayMs ?? 0,
     apiResponder: options.apiResponder || null,
     detectedIp: options.detectedIp || "192.168.43.1",
+    enrollment: options.enrollment || null,
   };
 
   let windowRef = null;
@@ -1112,55 +1114,57 @@ export function createStatefulNativeStub(options = {}) {
 
   function defaultApiHandler(method, apiPath, bodyObj) {
     if (apiPath === "/api/ping") {
-      return { ok: true, alias: state.config.gatewayAlias, version: "3.1.0" };
-    }
-    if (apiPath === "/api/pair") {
-      if (bodyObj && bodyObj.pin === state.config.pin) {
-        const sec = state.config.pairingSecret || crypto.randomBytes(32).toString("hex");
-        state.config.pairingSecret = sec;
-        return { ok: true, pairingSecret: sec, secret: sec, gatewayAlias: state.config.gatewayAlias };
-      }
-      return { ok: false, status: 401, error: "Invalid PIN" };
+      return { ok: true, device: state.config.gatewayAlias };
     }
     if (apiPath === "/api/state") {
       return {
         ok: true,
         sessionEpoch: "epoch-1",
-        linkState: state.config.linkState || "WIFI_SSE",
-        gatewayAlias: state.config.gatewayAlias,
+        device: state.config.gatewayAlias,
         speakerOn: false,
-        telemetry: {
-          battery: 88,
-          charging: true,
-          sims: [
-            { slot: 0, subId: 1, carrier: "Jio 5G", number: "+919876543210" },
-            { slot: 1, subId: 2, carrier: "Airtel", number: "+919811122334" },
-          ],
-        },
+        telemetry: { battery: 88, charging: true },
+        sims: [
+          { slotIndex: 0, subscriptionId: 1, carrierName: "Carrier one", number: "+919876543210" },
+          { slotIndex: 1, subscriptionId: 2, carrierName: "Carrier two", number: "+919811122334" },
+        ],
         sms: [],
-        calls: [],
+        callLogs: [],
       };
     }
-    if (apiPath === "/api/upi/pay" || apiPath === "/api/sms/send" || apiPath === "/api/sms/read" || apiPath === "/api/sms/delete" ||
+    if (apiPath === "/api/call/speaker") return { ok: true, speakerOn: !!bodyObj?.on };
+    if (apiPath === "/api/upi/pay" || apiPath === "/api/sms/send" ||
         apiPath === "/api/call/dial" || apiPath === "/api/call/answer" || apiPath === "/api/call/end" ||
-        apiPath === "/api/call/speaker" || apiPath === "/api/call/reject_sms" || apiPath === "/api/call/forward" ||
+        apiPath === "/api/call/reject_sms" || apiPath === "/api/call/forward" ||
         apiPath === "/api/device/find") {
       return { ok: true };
     }
-    return { ok: true };
+    return { ok: false, error: "Unknown endpoint" };
   }
 
   const native = {
     getConfig: () => JSON.stringify(state.config),
-    saveConfig: (jsonStr) => {
-      state.calls.push({ method: "saveConfig", args: [jsonStr] });
-      try {
-        const parsed = JSON.parse(jsonStr);
-        Object.assign(state.config, parsed);
-        return true;
-      } catch {
-        return false;
-      }
+    saveConfig: (mode, gatewayIp, upiApp, autoPushUpi, autoCopyOtp, autoBootGateway) => {
+      state.calls.push({ method: "saveConfig", args: [mode, gatewayIp, upiApp, autoPushUpi, autoCopyOtp, autoBootGateway] });
+      Object.assign(state.config, { mode, gatewayIp, upiApp, autoPushUpi, autoCopyOtp, autoBootGateway });
+    },
+    saveConfigExt: (gatewayAlias, clientAlias, transportPref, bluetoothMac, defaultSimSlot, autoBootClient, confirmBeforeCall) => {
+      state.calls.push({ method: "saveConfigExt", args: [gatewayAlias, clientAlias, transportPref, bluetoothMac,
+        defaultSimSlot, autoBootClient, confirmBeforeCall] });
+      Object.assign(state.config, { gatewayAlias, clientAlias, transportPref, bluetoothMac, defaultSimSlot, autoBootClient, confirmBeforeCall });
+    },
+    newEnrollment: () => state.config.gatewayReady
+      ? `simbridge://join?ip=${state.config.localIp}&k=${"A".repeat(43)}&t=${"B".repeat(22)}`
+      : "ERR:Gateway is starting",
+    enrollGatewayAsync: (reqId, ip, pin, token) => {
+      state.calls.push({ method: "enrollGatewayAsync", args: [reqId, ip, pin, token] });
+      const response = state.enrollment ? state.enrollment(ip, pin, token) : { ok: true };
+      if (response.ok) Object.assign(state.config, { gatewayIp: ip, hasPairingSecret: true, pairingPending: false });
+      scheduleResult(reqId, response);
+    },
+    discardEnrollmentAsync: (reqId) => {
+      state.calls.push({ method: "discardEnrollmentAsync", args: [reqId] });
+      state.config.pairingPending = false;
+      scheduleResult(reqId, { ok: true });
     },
     apiCallAsync: (reqId, method, apiPath, bodyJson) => {
       let bodyObj = null;
@@ -1184,6 +1188,7 @@ export function createStatefulNativeStub(options = {}) {
       const res = typeof state.detectedIp === "function"
         ? state.detectedIp(reqId)
         : { ok: true, ip: state.detectedIp };
+      if (res.ok) state.config.gatewayIp = res.ip;
       scheduleResult(reqId, res);
     },
     getPinnedPayees: () => JSON.stringify(state.pinnedPayees),
@@ -1198,12 +1203,14 @@ export function createStatefulNativeStub(options = {}) {
     },
     getContactsJson: () => JSON.stringify(state.contacts),
     getGatewayLogs: () => JSON.stringify(state.gatewayLogs),
+    getPairedBluetoothDevices: () => JSON.stringify(state.config.pairedBtDevices),
+    isBatteryOptimized: () => !state.config.batteryOptIgnored,
     clearPendingUpi: () => { state.calls.push({ method: "clearPendingUpi", args: [] }); },
     clearPendingQrImage: () => { state.calls.push({ method: "clearPendingQrImage", args: [] }); },
-    startGateway: () => { state.calls.push({ method: "startGateway", args: [] }); },
-    stopGateway: () => { state.calls.push({ method: "stopGateway", args: [] }); },
-    startClientSync: () => { state.calls.push({ method: "startClientSync", args: [] }); },
-    stopClientSync: () => { state.calls.push({ method: "stopClientSync", args: [] }); },
+    startGateway: () => { state.calls.push({ method: "startGateway", args: [] }); state.config.gatewayRunning = true; },
+    stopGateway: () => { state.calls.push({ method: "stopGateway", args: [] }); state.config.gatewayRunning = state.config.gatewayReady = false; },
+    startClientSync: () => { state.calls.push({ method: "startClientSync", args: [] }); state.config.clientRunning = true; },
+    stopClientSync: () => { state.calls.push({ method: "stopClientSync", args: [] }); state.config.clientRunning = false; },
     copyText: (text) => {
       state.copiedTexts.push(String(text));
       state.calls.push({ method: "copyText", args: [text] });
@@ -1234,9 +1241,9 @@ export function createStatefulNativeStub(options = {}) {
       state.permissionsRequested.push("overlay");
       state.calls.push({ method: "openOverlaySettings", args: [] });
     },
-    requestIgnoreBatteryOptimizations: () => {
+    requestBatteryOptimizationExemption: () => {
       state.permissionsRequested.push("battery");
-      state.calls.push({ method: "requestIgnoreBatteryOptimizations", args: [] });
+      state.calls.push({ method: "requestBatteryOptimizationExemption", args: [] });
     },
   };
 
@@ -1369,7 +1376,7 @@ export async function createAppSandbox(options = {}) {
       const t = setTimeout(() => {
         activeTimeouts.delete(t);
         if (typeof fn === "function") fn(...args);
-      }, Math.min(ms || 0, 25));
+      }, Math.min(ms || 0, 125));
       activeTimeouts.add(t);
       return id;
     },

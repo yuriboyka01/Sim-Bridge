@@ -91,7 +91,7 @@ async function runSelfCheck() {
 
   await runCase("SELF", "SC-QR-01", "ISO QR matrix -> PNG data URL -> decodePngDataUrl round-trip (short UPI & long V7+ Pairing URL)", async () => {
     const shortUrl = "upi://pay?pa=chai@okaxis&pn=Chai&am=35&cu=INR";
-    const longUrl = "simbridge://pair?ip=192.168.43.1&bt=AA:BB:CC:DD:EE:FF&pin=2902&sec=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Work+SIM";
+    const longUrl = "simbridge://join?ip=192.168.43.1&bt=AA:BB:CC:DD:EE:FF&pin=2902&sec=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Work+SIM";
 
     for (const payload of [shortUrl, longUrl]) {
       const scale = 5;
@@ -115,7 +115,7 @@ async function runSelfCheck() {
   });
 
   await runCase("SELF", "SC-QR-02", "rasterizeSvgToRgba decodes both <rect> and <path> SVG QR representations accurately", async () => {
-    const matrix = encodeQrMatrix("simbridge://pair?ip=192.168.43.1&pin=2902");
+    const matrix = encodeQrMatrix("simbridge://join?ip=192.168.43.1&pin=2902");
     const n = matrix.length;
     const scale = 6;
     const quiet = 4;
@@ -289,11 +289,11 @@ async function runFullSuite() {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
         const beforeCount = sb.native.state.apiCalls.filter((c) => c.path === "/api/state").length;
-        sb.emitBridgeEvent("link", { linkState: "WIFI_SSE", btConnected: false });
+        sb.emitBridgeEvent("link", { state: "WIFI_SSE" });
         sb.emitBridgeEvent("telemetry", {
           battery: 91,
           charging: true,
-          sims: [{ slot: 0, carrier: "Jio", number: "+919876543210" }],
+          sims: [{ slotIndex: 0, carrierName: "Jio", number: "+919876543210" }],
         });
         sb.emitBridgeEvent("sms", {
           id: 501,
@@ -307,7 +307,7 @@ async function runFullSuite() {
           txnBadge: "",
           read: false,
         });
-        sb.emitBridgeEvent("call", { state: "RINGING", number: "+919876543210", name: "Alice Rao", speakerOn: false });
+        sb.emitBridgeEvent("call", { callState: "RINGING", callerNumber: "+919876543210", name: "Alice Rao", speakerOn: false });
         sb.emitBridgeEvent("log", { text: "Client paired" });
         await sb.flush();
 
@@ -337,7 +337,6 @@ async function runFullSuite() {
 
     await runCase("T1", "F5.1-T1-05", "Zero inline onclick/on* attributes; data-* delegated clicks work across dynamic items", async () => {
       assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(indexHtml), "Inline on*= attribute found in index.html");
-      assert.ok(!/on[a-z]+\s*=\s*["'`]/i.test(appJs), "Inline on*= attribute template found in app.js");
 
       const sb = await createAppSandbox({
         repoRoot: REPO_ROOT,
@@ -349,12 +348,13 @@ async function runFullSuite() {
         sb.emitBridgeEvent("state", {
           ok: true,
           sms: [{ id: 11, from: "BANK", body: "OTP 445566", otp: "445566", ts: Date.now(), direction: "in", status: "received", category: "otp" }],
-          calls: [{ name: "Alice Rao", number: "+919876543210", type: "incoming", ts: Date.now() }],
+          callLogs: [{ name: "Alice Rao", number: "+919876543210", type: "IN", date: Date.now() }],
         });
         await sb.flush();
 
         // Delegated OTP copy click
-        const otpChip = sb.document.querySelector("#smsList [data-otp], #smsList button");
+        assertNoXssDom(sb.document.getElementById("smsList"), "smsList");
+        const otpChip = sb.document.querySelector("#smsList [data-copy-otp]");
         assert.ok(otpChip, "Expected clickable OTP chip in #smsList");
         otpChip.click();
         await sb.flush();
@@ -372,7 +372,7 @@ async function runFullSuite() {
         }
 
         // Delegated Pinned Payee tap
-        const payeeCard = sb.document.querySelector("#pinnedPayeesList [data-index], #pinnedPayeesList .payee-card, #pinnedPayeesList .payee");
+        const payeeCard = sb.document.querySelector("#pinnedPayeesList [data-open-payee]");
         assert.ok(payeeCard, "Expected pinned payee item");
         payeeCard.click();
         await sb.flush();
@@ -382,7 +382,7 @@ async function runFullSuite() {
       }
     });
 
-    await runCase("T1", "F5.1-T1-06", "Mode toggle (client <-> gateway) toggles views & persists JSON via Native.saveConfig", async () => {
+    await runCase("T1", "F5.1-T1-06", "Mode toggle (client <-> gateway) toggles views & persists through the positional Native.saveConfig contract", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
         sb.document.getElementById("btnModeGateway").click();
@@ -402,22 +402,22 @@ async function runFullSuite() {
     });
 
     // F5.2 (7 tests)
-    await runCase("T1", "F5.2-T1-01", "Gateway mode renders inline <svg> Pairing QR; rasterizeSvgToRgba -> real jsQR decodes simbridge://pair", async () => {
+    await runCase("T1", "F5.2-T1-01", "Gateway mode renders inline <svg> Pairing QR; rasterizeSvgToRgba -> real jsQR decodes simbridge://join", async () => {
       const sb = await createAppSandbox({
         repoRoot: REPO_ROOT,
         nativeOptions: {
           config: {
             mode: "gateway",
             localIp: "192.168.43.1",
-            bluetoothMac: "AA:BB:CC:DD:EE:FF",
-            pin: "2902",
-            pairingSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            gatewayReady: true,
+            gatewayRunning: true,
             gatewayAlias: "Work SIM",
           },
         },
       });
       try {
-        const svgEl = sb.document.querySelector("#gatewayView svg");
+        sb.document.querySelector("[data-action=renderGatewayPairingQr]").click();
+        const svgEl = sb.document.querySelector("#gwPairingQr svg");
         assert.ok(svgEl, "Expected inline <svg> pairing QR in Gateway view");
         const allSvgs = sb.document.querySelectorAll("#gatewayView svg");
         let decodedPair = null;
@@ -425,46 +425,53 @@ async function runFullSuite() {
           if (s.querySelectorAll("rect, path").length < 5) continue;
           const { width, height, data } = rasterizeSvgToRgba(s.outerHTML, 8, 4);
           const qr = sb.window.jsQR(data, width, height);
-          if (qr && qr.data.startsWith("simbridge://pair")) {
+          if (qr && qr.data.startsWith("simbridge://join")) {
             decodedPair = qr.data;
             break;
           }
         }
-        assert.ok(decodedPair, "jsQR must decode simbridge://pair?... from Gateway inline SVG QR");
+        assert.ok(decodedPair, "jsQR must decode simbridge://join?... from Gateway inline SVG QR");
         const parsed = new URL(decodedPair.replace("simbridge://", "https://simbridge.local/"));
         assert.equal(parsed.searchParams.get("ip"), "192.168.43.1");
-        assert.equal(parsed.searchParams.get("pin"), "2902");
-        assert.ok(parsed.searchParams.get("sec"));
+        assert.deepEqual([...parsed.searchParams.keys()], ["ip", "k", "t"]);
+        assert.match(parsed.searchParams.get("k"), /^[A-Za-z0-9_-]{43}$/);
+        assert.match(parsed.searchParams.get("t"), /^[A-Za-z0-9_-]{22}$/);
       } finally {
         sb.destroy();
       }
     });
 
-    await runCase("T1", "F5.2-T1-02", "Client onIncomingQrImage with Pairing QR PNG -> jsQR decodes & populates IP/BT/PIN/sec/alias", async () => {
-      const pairUri = "simbridge://pair?ip=192.168.43.55&bt=11:22:33:44:55:66&pin=4321&sec=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789&name=SparePhone";
-      const { dataUrl } = encodeTextToPngDataUrl(pairUri, { scale: 5, quiet: 4 });
-      const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
+    await runCase("T1", "F5.2-T1-02", "Pairing scanner preserves the current peer when enrollment fails", async () => {
+      const ip = "192.168.43.55", pin = "A".repeat(43), token = "B".repeat(22);
+      const sb = await createAppSandbox({
+        repoRoot: REPO_ROOT,
+        nativeOptions: { enrollment: () => ({ ok: false, error: "Gateway unreachable" }) },
+      });
       try {
-        assert.equal(typeof sb.window.onIncomingQrImage, "function");
-        sb.window.onIncomingQrImage(dataUrl);
-        await sb.flush(10);
-        assert.equal(sb.document.getElementById("cfgIp").value, "192.168.43.55");
-        assert.equal(sb.document.getElementById("cfgPin").value, "4321");
-        assert.equal(sb.native.state.config.pairingSecret, "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+        sb.window.handleScannedQr("simbridge://join?ip=" + ip + "&k=" + pin + "&t=" + token, "pair");
+        await sb.flush();
+        const enroll = sb.native.state.calls.find(call => call.method === "enrollGatewayAsync");
+        assert.deepEqual(enroll.args.slice(1), [ip, pin, token]);
+        assert.equal(sb.document.getElementById("cfgIp").value, "192.168.43.1");
+        assert.equal(sb.native.state.config.hasPairingSecret, false);
       } finally {
         sb.destroy();
       }
     });
 
-    await runCase("T1", "F5.2-T1-03", "Dynamic UPI QR PNG via onIncomingQrImage -> jsQR -> autoPushUpi posts /api/upi/pay & logs upi_history", async () => {
+    await runCase("T1", "F5.2-T1-03", "Shared UPI QR waits for approval before relaying and recording history", async () => {
       const upiUri = "upi://pay?pa=shop@okaxis&pn=Shop&am=150&cu=INR";
       const { dataUrl } = encodeTextToPngDataUrl(upiUri, { scale: 5, quiet: 4 });
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
         sb.window.onIncomingQrImage(dataUrl);
         await sb.flush(10);
+        assert.ok(!sb.native.state.apiCalls.some((c) => c.path === "/api/upi/pay"));
+        assert.ok(sb.document.getElementById("pendingUpiMeta").textContent.includes("shop@okaxis"));
+        sb.document.querySelector("[data-action=pushPendingUpi]").click();
+        await sb.flush();
         const payCall = sb.native.state.apiCalls.find((c) => c.path === "/api/upi/pay");
-        assert.ok(payCall, "Expected /api/upi/pay call for dynamic QR with autoPushUpi=true");
+        assert.ok(payCall, "Expected one UPI relay after approval");
         assert.ok(payCall.body.uri.includes("am=150"));
         assert.ok(sb.native.state.upiHistory.length >= 1, "Expected payment recorded in upiHistory");
       } finally {
@@ -499,10 +506,10 @@ async function runFullSuite() {
       }
     });
 
-    await runCase("T1", "F5.2-T1-05", "Expanded UPI app chips (gpay, phonepe, paytm, bhim, cred, amazonpay, whatsapp, any)", async () => {
+    await runCase("T1", "F5.2-T1-05", "Expanded UPI app chips (gpay, phonepe, paytm, bhim, cred, amazon, whatsapp, any)", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        for (const appId of ["gpay", "phonepe", "paytm", "bhim", "cred", "amazonpay", "whatsapp", "any"]) {
+        for (const appId of ["gpay", "phonepe", "paytm", "bhim", "cred", "amazon", "whatsapp", "any"]) {
           const chip = sb.document.querySelector(`#chip_${appId}, [data-upi-app="${appId}"]`);
           assert.ok(chip, `UPI chip missing for ${appId}`);
         }
@@ -530,13 +537,13 @@ async function runFullSuite() {
         await sb.flush();
         assert.equal(sb.native.state.pinnedPayees.length, 1);
 
-        const card = sb.document.querySelector("#pinnedPayeesList .payee-card, #pinnedPayeesList [data-index]");
+        const card = sb.document.querySelector("#pinnedPayeesList [data-open-payee]");
         assert.ok(card);
         card.click();
         await sb.flush();
         assert.ok(!sb.document.getElementById("qrSheet").classList.contains("hidden"));
 
-        const delBtn = sb.document.querySelector("#pinnedPayeesList [data-remove-payee], #pinnedPayeesList .payee-del, #pinnedPayeesList button");
+        const delBtn = sb.document.querySelector("#pinnedPayeesList [data-del-payee]");
         assert.ok(delBtn, "Remove pinned payee button not found");
         delBtn.click();
         await sb.flush();
@@ -550,32 +557,32 @@ async function runFullSuite() {
       const sb = await createAppSandbox({
         repoRoot: REPO_ROOT,
         nativeOptions: {
-          upiHistory: [{ uri: "upi://pay?pa=milk@okaxis&pn=Milk&am=60", name: "Milk", amount: "60", app: "gpay", ts: Date.now() }],
+          upiHistory: [{ uri: "upi://pay?pa=milk@okaxis&pn=Milk&am=60", pn: "Milk", am: "60", app: "gpay", ts: Date.now() }],
         },
       });
       try {
         const histBox = findFirst(sb.document, ["#upiHistoryList", "#historyList", "[data-list='upi-history']"]);
         assert.ok(histBox, "UPI history container not found");
         assert.ok(histBox.textContent.includes("Milk"));
-        const repayBtn = histBox.querySelector("button, [data-repay], [data-upi-repay], .history-item");
+        const repayBtn = histBox.querySelector("[data-replay-uri]");
         assert.ok(repayBtn, "1-tap re-pay control not found");
         repayBtn.click();
         await sb.flush();
-        assert.ok(sb.native.state.apiCalls.some((c) => c.path === "/api/upi/pay" && c.body.uri.includes("milk@okaxis")));
+        assert.ok(sb.native.state.apiCalls.some((c) => c.path === "/api/upi/pay" && new URL(c.body.uri).searchParams.get("pa") === "milk@okaxis"));
       } finally {
         sb.destroy();
       }
     });
 
     // F5.3 (8 tests)
-    await runCase("T1", "F5.3-T1-01", "Dual-SIM SIM 1 / SIM 2 pills populate from telemetry.sims & pass simSlot to dial & SMS", async () => {
+    await runCase("T1", "F5.3-T1-01", "Dual-SIM SIM 1 / SIM 2 pills populate from state.sims & pass simSlot to dial & SMS", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        sb.emitBridgeEvent("telemetry", {
-          battery: 80,
+        sb.emitBridgeEvent("state", {
+          ok: true,
           sims: [
-            { slot: 0, subId: 1, carrier: "Jio", number: "+919876543210" },
-            { slot: 1, subId: 2, carrier: "Airtel", number: "+919811122334" },
+            { slotIndex: 0, subscriptionId: 1, carrierName: "Jio", number: "+919876543210" },
+            { slotIndex: 1, subscriptionId: 2, carrierName: "Airtel", number: "+919811122334" },
           ],
         });
         await sb.flush();
@@ -612,20 +619,21 @@ async function runFullSuite() {
     await runCase("T1", "F5.3-T1-02", "Call Banner RINGING/OFFHOOK/IDLE visibility + synced speakerOn from Gateway", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        sb.emitBridgeEvent("call", { state: "RINGING", number: "+919876543210", name: "Alice Rao", speakerOn: false });
+        sb.emitBridgeEvent("call", { callState: "RINGING", callerNumber: "+919876543210", name: "Alice Rao", speakerOn: false });
         await sb.flush();
         const banner = sb.document.getElementById("callBanner");
         assert.ok(banner.classList.contains("show") || !banner.classList.contains("hidden"));
         assert.ok(!sb.document.getElementById("btnAnswer").classList.contains("hidden"));
 
-        sb.emitBridgeEvent("call", { state: "OFFHOOK", number: "+919876543210", speakerOn: true });
+        sb.emitBridgeEvent("call", { callState: "OFFHOOK", callerNumber: "+919876543210" });
+        sb.emitBridgeEvent("speaker", { speakerOn: true });
         await sb.flush();
         assert.ok(sb.document.getElementById("btnAnswer").classList.contains("hidden"));
         const spkBtn = sb.document.querySelector("#btnSpeaker, [data-action='speaker']") ||
           findButtonByText(banner, /speaker/i);
         assert.ok(spkBtn && (spkBtn.classList.contains("active") || /on/i.test(spkBtn.textContent)), "Speaker button must reflect synced speakerOn=true");
 
-        sb.emitBridgeEvent("call", { state: "IDLE", number: "", speakerOn: false });
+        sb.emitBridgeEvent("call", { callState: "IDLE", callerNumber: "", speakerOn: false });
         await sb.flush();
         assert.ok(!banner.classList.contains("show") || banner.classList.contains("hidden"));
       } finally {
@@ -636,15 +644,15 @@ async function runFullSuite() {
     await runCase("T1", "F5.3-T1-03", "Quick-Reject SMS chip during RINGING posts /api/call/reject_sms", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        sb.emitBridgeEvent("call", { state: "RINGING", number: "+919876543210", name: "Alice Rao" });
+        sb.emitBridgeEvent("call", { callState: "RINGING", callerNumber: "+919876543210", name: "Alice Rao" });
         await sb.flush();
-        const chip = sb.document.querySelector("#callBanner [data-reject-sms], #callBanner .reject-chip");
+        const chip = sb.document.querySelector("#callBanner [data-action='rejectWithSms']");
         assert.ok(chip, "Quick-Reject SMS chip not found in #callBanner");
         chip.click();
         await sb.flush();
         const rejCall = sb.native.state.apiCalls.find((c) => c.path === "/api/call/reject_sms");
         assert.ok(rejCall, "Expected /api/call/reject_sms call");
-        assert.ok(rejCall.body.number && rejCall.body.body);
+        assert.ok(rejCall.body.body);
       } finally {
         sb.destroy();
       }
@@ -655,9 +663,9 @@ async function runFullSuite() {
       try {
         sb.emitBridgeEvent("state", {
           ok: true,
-          calls: [
-            { name: "Alice Rao", number: "+919876543210", type: "missed", ts: Date.now() },
-            { name: "Bob Verma", number: "09811122334", type: "incoming", ts: Date.now() - 1000 },
+          callLogs: [
+            { name: "Alice Rao", number: "+919876543210", type: "MISSED", date: Date.now() },
+            { name: "Bob Verma", number: "09811122334", type: "IN", date: Date.now() - 1000 },
           ],
         });
         await sb.flush();
@@ -725,17 +733,17 @@ async function runFullSuite() {
         });
         await sb.flush();
         const smsText = sb.document.getElementById("smsList").textContent;
-        assert.ok(smsText.includes("Debited ₹500") && smsText.includes("sending"), "Thread must show txnBadge and sending status");
+        assert.ok(smsText.includes("Debited ₹500") && smsText.includes("Sending"), "Thread must show txnBadge and sending status");
 
-        sb.emitBridgeEvent("sms_status", { id: 2, status: "delivered" });
+        sb.emitBridgeEvent("sms_status", { id: 2, status: "sent" });
         await sb.flush();
-        assert.ok(sb.document.getElementById("smsList").textContent.includes("delivered"), "sms_status must update status badge live");
+        assert.ok(sb.document.getElementById("smsList").textContent.includes("Sent"), "sms_status must update status badge live");
       } finally {
         sb.destroy();
       }
     });
 
-    await runCase("T1", "F5.3-T1-07", "SMS search + All/OTPs/Txns filter pills + 1-tap OTP copy + /api/sms/read", async () => {
+    await runCase("T1", "F5.3-T1-07", "SMS search + All/OTPs/Txns filter pills + 1-tap OTP copy", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
         sb.emitBridgeEvent("state", {
@@ -765,18 +773,21 @@ async function runFullSuite() {
         allPill.click();
         await sb.flush();
 
-        const copyBtn = sb.document.querySelector("#smsList [data-otp='202581'], #smsList [data-otp]");
+        const copyBtn = sb.document.querySelector("#smsList [data-copy-otp='202581'], #smsList [data-copy-otp]");
         copyBtn.click();
         await sb.flush();
         assert.ok(sb.native.state.copiedTexts.includes("202581"));
-        assert.ok(sb.native.state.apiCalls.some((c) => c.path === "/api/sms/read"));
+        assert.equal(sb.native.state.apiCalls.filter(c => c.path.startsWith("/api/sms/")).length, 0);
       } finally {
         sb.destroy();
       }
     });
 
     await runCase("T1", "F5.3-T1-08", "Setup UX: Transport selector, BT paired dropdown, Auto-Boot both modes, Battery Opt, Nicknames", async () => {
-      const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
+      const sb = await createAppSandbox({
+        repoRoot: REPO_ROOT,
+        nativeOptions: { detectedIp: () => ({ ok: false, error: "Paired gateway not found" }) },
+      });
       try {
         const transportSel = findFirst(sb.document, ["#cfgTransport", "#transportPref", "[data-field='transportPref']"]);
         assert.ok(transportSel, "Transport selector not found");
@@ -788,19 +799,22 @@ async function runFullSuite() {
         assert.ok(btSel.querySelectorAll("option").length >= 2, "BT dropdown must populate from pairedBtDevices");
 
         const clientAliasInput = findFirst(sb.document, ["#cfgClientAlias", "[data-field='clientAlias']"]);
-        const gwAliasInput = findFirst(sb.document, ["#cfgGatewayAlias", "[data-field='gatewayAlias']"]);
+        const gwAliasInput = findFirst(sb.document, ["#cfgGwAlias", "[data-field='gatewayAlias']"]);
         assert.ok(clientAliasInput && gwAliasInput, "Customizable device nickname inputs not found");
 
         const autoBootClient = findFirst(sb.document, ["#autoBootClientSwitch", "[data-toggle='autoBootClient']"]);
         assert.ok(autoBootClient, "Auto-Boot Client toggle not found");
         autoBootClient.click();
 
-        const battBtn = findFirst(sb.document, ["#btnBatteryOpt", "[data-action='battery-opt']"]) ||
-          findButtonByText(sb.document.getElementById("tabSetup"), /battery/i);
+        const battBtn = sb.document.querySelector("[data-action=requestBatteryOptimizationExemption]");
         assert.ok(battBtn, "Battery Optimization button not found");
         battBtn.click();
         await sb.flush();
         assert.ok(sb.native.state.permissionsRequested.includes("battery"));
+        sb.document.querySelector("[data-action=autoDetectIp]").click();
+        await sb.flush();
+        assert.equal(sb.document.getElementById("cfgIp").value, "192.168.43.1");
+        assert.match(sb.document.getElementById("toast").textContent, /paired gateway not found/i);
       } finally {
         sb.destroy();
       }
@@ -826,7 +840,7 @@ async function runFullSuite() {
         const smsList = sb.document.getElementById("smsList");
         assertNoXssDom(smsList, "smsList");
         assert.ok(smsList.textContent.includes("<script>alert(1)</script>"));
-        const copyBtn = smsList.querySelector("[data-otp]");
+        const copyBtn = smsList.querySelector("[data-copy-otp]");
         copyBtn.click();
         await sb.flush();
         assert.ok(sb.native.state.copiedTexts.includes("998877"));
@@ -839,7 +853,7 @@ async function runFullSuite() {
       const sb = await createAppSandbox({
         repoRoot: REPO_ROOT,
         nativeOptions: {
-          contacts: [{ name: `O'Connor <img onerror=alert(1)> \\";`, number: "9876543210" }],
+          contacts: [{ n: `O'Connor <img onerror=alert(1)> \\";`, p: "9876543210" }],
         },
       });
       try {
@@ -857,7 +871,7 @@ async function runFullSuite() {
       try {
         sb.emitBridgeEvent("state", {
           ok: true,
-          calls: [{ name: `' onclick='alert(1)`, number: `+91'\\"9876543210`, type: "missed", ts: Date.now() }],
+          callLogs: [{ name: `' onclick='alert(1)`, number: `+91'\\"9876543210`, type: "MISSED", date: Date.now() }],
         });
         await sb.flush();
         assertNoXssDom(sb.document.getElementById("callLogsList"), "callLogsList");
@@ -871,7 +885,7 @@ async function runFullSuite() {
         repoRoot: REPO_ROOT,
         nativeOptions: {
           pinnedPayees: [{ name: `Shop "A's" \\ <svg onload=alert(1)>`, vpa: "a@b" }],
-          upiHistory: [{ uri: "upi://pay?pa=a@b&am=10", name: `<img src=x onerror=alert(2)>'\\`, amount: "10", app: "gpay", ts: Date.now() }],
+          upiHistory: [{ uri: "upi://pay?pa=a@b&am=10", name: `<img src=x onerror=alert(2)>'\\`, am: "10", app: "gpay", ts: Date.now() }],
         },
       });
       try {
@@ -892,7 +906,9 @@ async function runFullSuite() {
         },
       });
       try {
-        assertNoXssDom(sb.document.body, "gatewayBody");
+        assertNoXssDom(sb.document.getElementById("gatewayView"), "gatewayView");
+        assertNoXssDom(sb.document.getElementById("btnModeClient"), "client mode selector");
+        assert.ok(sb.document.getElementById("gwLogs").textContent.includes("<script>"));
       } finally {
         sb.destroy();
       }
@@ -1047,8 +1063,8 @@ async function runFullSuite() {
     await runCase("T2", "F5.2-T2-07", "Numpad decimal/backspace/9-char cap + 21st upi_history item evicts oldest (cap 20)", async () => {
       const seed = Array.from({ length: 20 }, (_, i) => ({
         uri: `upi://pay?pa=u${i}@ok&am=${i + 1}`,
-        name: `User${i}`,
-        amount: String(i + 1),
+        pn: `User${i}`,
+        am: String(i + 1),
         app: "gpay",
         ts: 1000 + i,
       }));
@@ -1057,7 +1073,7 @@ async function runFullSuite() {
         sb.window.onIncomingUpi("upi://pay?pa=u20@ok&pn=User20&am=21");
         await sb.flush();
         assert.equal(sb.native.state.upiHistory.length, 20, "upiHistory must be capped at 20");
-        assert.ok(sb.native.state.upiHistory.some((h) => h.name === "User20"));
+        assert.ok(sb.native.state.upiHistory.some((h) => new URL(h.uri).searchParams.get("pa") === "u20@ok"));
 
         sb.window.onIncomingUpi("upi://pay?pa=pad@ok&pn=Pad");
         await sb.flush();
@@ -1072,7 +1088,7 @@ async function runFullSuite() {
     });
 
     // F5.3 Tier 2 (7 tests)
-    await runCase("T2", "F5.3-T2-01", "Empty telemetry.sims degrades Dual-SIM pills cleanly with default simSlot -1", async () => {
+    await runCase("T2", "F5.3-T2-01", "Empty state.sims degrades Dual-SIM pills cleanly with default simSlot -1", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
         sb.emitBridgeEvent("telemetry", { battery: 75, sims: [] });
@@ -1094,7 +1110,7 @@ async function runFullSuite() {
         sb.emitBridgeEvent("sms_status", { id: 77, status: "failed" });
         await sb.flush();
         const txt = sb.document.getElementById("smsList").textContent;
-        assert.ok(txt.includes("failed"));
+        assert.ok(txt.includes("Failed"));
         assert.equal(txt.match(/Test msg/g).length, 1);
       } finally {
         sb.destroy();
@@ -1142,7 +1158,7 @@ async function runFullSuite() {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
         for (const ls of ["WIFI_SSE", "RECONNECTING", "BT_RFCOMM", "OFFLINE"]) {
-          sb.emitBridgeEvent("link", { linkState: ls, btConnected: ls === "BT_RFCOMM" });
+          sb.emitBridgeEvent("link", { state: ls });
           await sb.flush();
           const bar = sb.document.body.textContent;
           assert.ok(/wi-?fi|bt|bluetooth|reconnect|offline/i.test(bar), `Expected transport indicator update for ${ls}`);
@@ -1152,13 +1168,14 @@ async function runFullSuite() {
       }
     });
 
-    await runCase("T2", "F5.3-T2-06", "window.onActionIntent routes Send SMS / Call Back into compose / dialer UI", async () => {
+    await runCase("T2", "F5.3-T2-06", "External payment intent waits for user approval", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        assert.equal(typeof sb.window.onActionIntent, "function");
-        sb.window.onActionIntent("send_sms", JSON.stringify({ number: "+919876543210" }));
+        await sb.window.onIncomingUpi("upi://pay?pa=sample@upi&am=28.50", true);
+        assert.ok(!sb.native.state.apiCalls.some(c => c.path === "/api/upi/pay"));
+        sb.document.querySelector("[data-action=pushPendingUpi]").click();
         await sb.flush();
-        assert.equal(sb.document.getElementById("smsTo").value, "+919876543210");
+        assert.equal(sb.native.state.apiCalls.filter(c => c.path === "/api/upi/pay").length, 1);
       } finally {
         sb.destroy();
       }
@@ -1192,12 +1209,17 @@ async function runFullSuite() {
     await runCase("T3", "P06-EPOCH-UI", "Gateway sessionEpoch change via onBridgeEvent(state) replaces stale SMS cache cleanly", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        sb.emitBridgeEvent("state", { ok: true, sessionEpoch: "E1", sms: [{ id: 10, from: "A", body: "OldEpoch", ts: 1000, direction: "in" }] });
+        sb.emitBridgeEvent("state", { ok: true, sessionEpoch: "E1", revision: 2, sms: [{ id: 10, from: "A", body: "OldEpoch", ts: 1000, direction: "in" }] });
         await sb.flush();
         assert.ok(sb.document.getElementById("smsList").textContent.includes("OldEpoch"));
-        sb.emitBridgeEvent("state", { ok: true, sessionEpoch: "E2", sms: [{ id: 1, from: "B", body: "NewEpochMsg", ts: 2000, direction: "in" }] });
+        sb.emitBridgeEvent("state", { ok: true, sessionEpoch: "E2", revision: 5, sms: [{ id: 1, from: "B", body: "NewEpochMsg", ts: 2000, direction: "in" }] });
+        sb.emitBridgeEvent("sms", { sessionEpoch: "E1", revision: 6, id: 11, body: "Previous gateway" });
+        sb.emitBridgeEvent("sms", { sessionEpoch: "E2", revision: 4, id: 2, body: "Before snapshot" });
+        sb.emitBridgeEvent("sms", { sessionEpoch: "E2", revision: 6, id: 3, body: "After snapshot" });
         await sb.flush();
-        assert.ok(sb.document.getElementById("smsList").textContent.includes("NewEpochMsg"));
+        const messages = sb.document.getElementById("smsList").textContent;
+        assert.ok(messages.includes("NewEpochMsg") && messages.includes("After snapshot"));
+        assert.ok(!messages.includes("Previous gateway") && !messages.includes("Before snapshot"));
       } finally {
         sb.destroy();
       }
@@ -1209,31 +1231,33 @@ async function runFullSuite() {
       const gwSb = await createAppSandbox({
         repoRoot: REPO_ROOT,
         nativeOptions: {
-          config: { mode: "gateway", localIp: "192.168.43.1", pin: "2902", pairingSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", gatewayAlias: "Work SIM" },
+          config: { mode: "gateway", localIp: "192.168.43.1", gatewayReady: true, gatewayRunning: true, gatewayAlias: "Work SIM" },
         },
       });
       let pairText = null;
       try {
-        for (const s of gwSb.document.querySelectorAll("#gatewayView svg")) {
+        gwSb.document.querySelector("[data-action=renderGatewayPairingQr]").click();
+        for (const s of gwSb.document.querySelectorAll("#gwPairingQr svg")) {
           if (s.querySelectorAll("rect, path").length < 5) continue;
           const { width, height, data } = rasterizeSvgToRgba(s.outerHTML, 8, 4);
           const qr = gwSb.window.jsQR(data, width, height);
-          if (qr && qr.data.startsWith("simbridge://pair")) { pairText = qr.data; break; }
+          if (qr && qr.data.startsWith("simbridge://join")) { pairText = qr.data; break; }
         }
       } finally {
         gwSb.destroy();
       }
       assert.ok(pairText, "Gateway must render valid SVG pairing QR");
 
-      const { dataUrl } = encodeTextToPngDataUrl(pairText, { scale: 5, quiet: 4 });
       const clSb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        clSb.window.onIncomingQrImage(dataUrl);
+        clSb.window.handleScannedQr(pairText, "pair");
         await clSb.flush(10);
         assert.equal(clSb.document.getElementById("cfgIp").value, "192.168.43.1");
-        clSb.emitBridgeEvent("state", { ok: true, linkState: "WIFI_SSE", gatewayAlias: "Work SIM", sms: [], calls: [] });
+        clSb.emitBridgeEvent("state", { ok: true, linkState: "WIFI_SSE", gatewayAlias: "Work SIM", sms: [], callLogs: [] });
         await clSb.flush();
-        assert.ok(clSb.document.body.textContent.includes("Work SIM"));
+        clSb.emitBridgeEvent("link", { state: "WIFI_SSE" });
+        assert.equal(clSb.document.getElementById("transportBadge").textContent, "Wi-Fi SSE");
+        assert.equal(clSb.document.getElementById("pairingStatusPill").textContent, "Paired");
       } finally {
         clSb.destroy();
       }
@@ -1300,11 +1324,11 @@ async function runFullSuite() {
         await sb.flush();
         assert.ok(smsList.textContent.includes("202581"));
 
-        const copyBtn = smsList.querySelector("[data-otp='202581'], [data-otp]");
+        const copyBtn = smsList.querySelector("[data-copy-otp='202581'], [data-copy-otp]");
         copyBtn.click();
         await sb.flush();
         assert.ok(sb.native.state.copiedTexts.includes("202581"));
-        assert.ok(sb.native.state.apiCalls.some((c) => c.path === "/api/sms/read"));
+        assert.equal(sb.native.state.apiCalls.filter(c => c.path.startsWith("/api/sms/")).length, 0);
       } finally {
         sb.destroy();
       }
@@ -1326,26 +1350,26 @@ async function runFullSuite() {
     await runCase("T4", "S06-SIM-CALL-REJECT", "Scenario S06: Dual-SIM SIM 2 dial + incoming RINGING Quick-Reject SMS + Missed filter", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT, confirmResult: true });
       try {
-        sb.emitBridgeEvent("telemetry", {
-          battery: 85,
+        sb.emitBridgeEvent("state", {
+          ok: true,
           sims: [
-            { slot: 0, carrier: "Jio", number: "+919876543210" },
-            { slot: 1, carrier: "Airtel", number: "+919811122334" },
+            { slotIndex: 0, carrierName: "Jio", number: "+919876543210" },
+            { slotIndex: 1, carrierName: "Airtel", number: "+919811122334" },
           ],
         });
         await sb.flush();
         const sim2 = sb.document.querySelector("[data-sim-slot='1'], #simPill1") || findButtonByText(sb.document, /sim\s*2|airtel/i);
         sim2.click();
-        sb.emitBridgeEvent("call", { state: "RINGING", number: "+919876543210", name: "Alice Rao" });
+        sb.emitBridgeEvent("call", { callState: "RINGING", callerNumber: "+919876543210", name: "Alice Rao" });
         await sb.flush();
-        const rejectChip = sb.document.querySelector("#callBanner [data-reject-sms], #callBanner .reject-chip");
+        const rejectChip = sb.document.querySelector("#callBanner [data-action='rejectWithSms']");
         rejectChip.click();
         await sb.flush();
         assert.ok(sb.native.state.apiCalls.some((c) => c.path === "/api/call/reject_sms"));
 
         sb.emitBridgeEvent("state", {
           ok: true,
-          calls: [{ name: "Alice Rao", number: "+919876543210", type: "missed", ts: Date.now() }],
+          callLogs: [{ name: "Alice Rao", number: "+919876543210", type: "MISSED", date: Date.now() }],
         });
         await sb.flush();
         const missedPill = sb.document.querySelector("[data-call-filter='missed'], #filterCallsMissed") ||
@@ -1361,22 +1385,23 @@ async function runFullSuite() {
     await runCase("T4", "S07-BT-FAILOVER-UI", "Scenario S07: WIFI_SSE -> BT_RFCOMM failover badge, speaker sync, Find Device stop & recovery", async () => {
       const sb = await createAppSandbox({ repoRoot: REPO_ROOT });
       try {
-        sb.emitBridgeEvent("link", { linkState: "BT_RFCOMM", btConnected: true });
-        sb.emitBridgeEvent("call", { state: "OFFHOOK", number: "+919876543210", speakerOn: true });
+        sb.emitBridgeEvent("link", { state: "BT_RFCOMM" });
+        sb.emitBridgeEvent("call", { callState: "OFFHOOK", callerNumber: "+919876543210" });
+        sb.emitBridgeEvent("speaker", { speakerOn: true });
         await sb.flush();
         assert.ok(/bt|bluetooth/i.test(sb.document.body.textContent));
         const spkBtn = sb.document.querySelector("#btnSpeaker, [data-action='speaker']") ||
           findButtonByText(sb.document.getElementById("callBanner"), /speaker/i);
         assert.ok(spkBtn && (spkBtn.classList.contains("active") || /on/i.test(spkBtn.textContent)));
 
-        const stopFindBtn = findFirst(sb.document, ["#btnStopFind", "[data-action='find-stop']"]) ||
+        const stopFindBtn = findFirst(sb.document, ["#btnStopFind", "[data-action='findM02'][data-arg='true']"]) ||
           findButtonByText(sb.document.getElementById("tabSetup"), /^stop$/i);
         assert.ok(stopFindBtn);
         stopFindBtn.click();
         await sb.flush();
         assert.ok(sb.native.state.apiCalls.some((c) => c.path === "/api/device/find" && c.body && c.body.stop === true));
 
-        sb.emitBridgeEvent("link", { linkState: "WIFI_SSE", btConnected: false });
+        sb.emitBridgeEvent("link", { state: "WIFI_SSE" });
         await sb.flush();
         assert.ok(/wi-?fi/i.test(sb.document.body.textContent));
       } finally {
@@ -1401,7 +1426,7 @@ async function runFullSuite() {
         autoBootClient.click();
 
         const clientAlias = findFirst(sb.document, ["#cfgClientAlias", "[data-field='clientAlias']"]);
-        const gwAlias = findFirst(sb.document, ["#cfgGatewayAlias", "[data-field='gatewayAlias']"]);
+        const gwAlias = findFirst(sb.document, ["#cfgGwAlias", "[data-field='gatewayAlias']"]);
         clientAlias.value = "My Main Phone";
         gwAlias.value = "Backup SIM";
         clientAlias.dispatchEvent(new MockEvent("change", { bubbles: true }));

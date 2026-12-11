@@ -4,8 +4,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
-import android.os.Build;
-import com.nisanth.simbridge.core.HmacAuth;
+import com.nisanth.simbridge.core.BluetoothSession;
 import org.json.JSONObject;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -25,11 +24,11 @@ import java.util.concurrent.TimeUnit;
 /**
  * Bluetooth RFCOMM SPP transport for SimBridge.
  *
- * Frame format: 4-byte big-endian length (int) + UTF-8 JSON body.
+ * BluetoothSession authenticates both peers and protects ordered JSON frames.
  *
  * Request JSON (client→gateway):
  *   { "reqId":"…", "method":"POST", "path":"/api/call/dial",
- *     "tsMs":…, "nonce":"…", "sig":"…", "body":"{…}" }
+ *     "body":"{…}" }
  *
  * Response JSON (gateway→client):
  *   { "reqId":"…", "ok":true, "data":{…} }
@@ -59,17 +58,20 @@ public class BluetoothLink {
 
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<String>> pending =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private volatile DataOutputStream clientOutput;
+    private volatile BluetoothSession clientSession;
+    private volatile String clientSecret = "";
     private volatile boolean stopped;
+
+    boolean isClientSession(String secret) { return clientSession != null && clientSecret.equals(secret); }
 
     String call(String secret, String method, String path, String body) throws Exception {
         String id = UUID.randomUUID().toString();
         java.util.concurrent.CompletableFuture<String> reply = new java.util.concurrent.CompletableFuture<>();
         pending.put(id, reply);
         try {
-            DataOutputStream output = clientOutput;
-            if (output == null) throw new IOException("Bluetooth disconnected");
-            synchronized (output) { sendRequest(output, secret, method, path, body, id); }
+            BluetoothSession session = clientSession;
+            if (session == null || !clientSecret.equals(secret)) throw new IOException("Bluetooth disconnected");
+            sendRequest(session, method, path, body, id);
             return reply.get(4, TimeUnit.SECONDS);
         } finally { pending.remove(id); }
     }
@@ -89,8 +91,7 @@ public class BluetoothLink {
         if (socket != null) try { socket.close(); } catch (IOException ignored) {}
     }
 
-    public void acceptLoop(BluetoothAdapter adapter, HmacAuth hmac,
-                           Supplier<String> currentSecret, BridgeRequestRouter router) {
+    public void acceptLoop(BluetoothAdapter adapter, Supplier<String> currentSecret, BridgeRequestRouter router) {
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
         try {
             while (!stopped) {
@@ -100,7 +101,7 @@ public class BluetoothLink {
                     try (BluetoothSocket socket = server.accept()) {
                         peer = socket;
                         if (stopped) break;
-                        serveGateway(socket, hmac, currentSecret, router, timer);
+                        serveGateway(socket, currentSecret, router, timer);
                     } finally { peer = null; }
                 } catch (IOException e) {
                     if (stopped) break;
@@ -111,13 +112,21 @@ public class BluetoothLink {
         } finally { timer.shutdownNow(); }
     }
 
-    private void serveGateway(BluetoothSocket socket, HmacAuth hmac, Supplier<String> currentSecret,
+    private void serveGateway(BluetoothSocket socket, Supplier<String> currentSecret,
                               BridgeRequestRouter router, ScheduledExecutorService timer) throws IOException {
         DataInputStream in = new DataInputStream(socket.getInputStream());
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         ArrayBlockingQueue<String> frames = new ArrayBlockingQueue<>(64);
         String secret = currentSecret.get();
         if (secret.isEmpty()) return;
+        ScheduledFuture<?> deadline = timer.schedule(() -> close(socket), 5, TimeUnit.SECONDS);
+        final BluetoothSession session;
+        try {
+            session = BluetoothSession.accept(in, out, secret);
+        } catch (IOException failure) {
+            deadline.cancel(false);
+            throw failure;
+        }
         BridgeStore.EventListener events = (type, json) -> {
             try {
                 JSONObject frame = new JSONObject().put("event", type).put("data", new JSONObject(json));
@@ -129,22 +138,19 @@ public class BluetoothLink {
                 while (!Thread.currentThread().isInterrupted()) {
                     String frame = frames.take();
                     if (!secret.equals(currentSecret.get())) break;
-                    writeFrame(out, frame);
+                    session.write(frame);
                 }
             } catch (Exception ended) {
             } finally { close(socket); }
         }, "bt-events");
-        ScheduledFuture<?> deadline = timer.schedule(() -> close(socket), 5, TimeUnit.SECONDS);
         boolean subscribed = false;
         try {
             while (!stopped) {
-                byte[] raw = readFrame(in);
-                if (raw == null || !secret.equals(currentSecret.get())) return;
-                JSONObject req = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                JSONObject req = new JSONObject(session.read());
+                if (!secret.equals(currentSecret.get())) return;
                 String method = req.getString("method"), path = req.getString("path");
                 String body = req.optString("body", "{}");
-                if (!hmac.verify(secret, method, path, req.optString("tsMs"), req.optString("nonce"),
-                        req.optString("sig"), body.getBytes(StandardCharsets.UTF_8))) return;
+                if ((!"GET".equals(method) && !"POST".equals(method)) || body.getBytes(StandardCharsets.UTF_8).length > 65536) return;
                 if (!subscribed) {
                     if (!"GET".equals(method) || !"/api/state".equals(path)) return;
                     deadline.cancel(false);
@@ -152,7 +158,7 @@ public class BluetoothLink {
                     subscribed = true;
                     JSONObject state = router.route(method, path, body);
                     if (!secret.equals(currentSecret.get())) return;
-                    writeFrame(out, new JSONObject().put("event", "state").put("data", state).toString());
+                    session.write(new JSONObject().put("event", "state").put("data", state).toString());
                     writer.start();
                 } else {
                     JSONObject result = router.route(method, path, body);
@@ -180,25 +186,33 @@ public class BluetoothLink {
     public void connectAndRead(BluetoothDevice device,
                                       String secretHex, EventCallback cb) {
         BluetoothSocket sock = null;
+        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
         try {
             sock = device.createRfcommSocketToServiceRecord(SPP_UUID);
             peer = sock;
             if (stopped) return;
+            BluetoothSocket connecting = sock;
+            ScheduledFuture<?> deadline = timer.schedule(() -> close(connecting), 12, TimeUnit.SECONDS);
             sock.connect();
             BridgeStore.addLog("BT connected to gateway: " + device.getAddress());
 
             DataInputStream  dis = new DataInputStream(sock.getInputStream());
             DataOutputStream dos = new DataOutputStream(sock.getOutputStream());
 
-            sendRequest(dos, secretHex, "GET", "/api/state", "{}", UUID.randomUUID().toString());
-            clientOutput = dos;
+            BluetoothSession session = BluetoothSession.connect(dis, dos, secretHex);
+            sendRequest(session, "GET", "/api/state", "{}", UUID.randomUUID().toString());
+            JSONObject initial = new JSONObject(session.read());
+            if (!"state".equals(initial.optString("event")) || initial.optJSONObject("data") == null || !deadline.cancel(false)) {
+                throw new IOException("Bluetooth did not provide initial gateway state");
+            }
+            clientSecret = secretHex;
+            clientSession = session;
+            cb.onEvent("state", initial.getJSONObject("data").toString());
 
             // Read loop
             while (!Thread.currentThread().isInterrupted()) {
-                byte[] raw = readFrame(dis);
-                if (raw == null) break;
                 try {
-                    JSONObject frame = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                    JSONObject frame = new JSONObject(session.read());
                     if (frame.has("event")) {
                         cb.onEvent(frame.getString("event"), frame.optString("data", "{}"));
                     }
@@ -206,38 +220,30 @@ public class BluetoothLink {
                         java.util.concurrent.CompletableFuture<String> waiting = pending.get(frame.optString("reqId"));
                         if (waiting != null) waiting.complete(frame.optString("data", frame.toString()));
                     }
-                } catch (Exception ignored) {}
+                } catch (org.json.JSONException invalid) { throw new IOException("Invalid Bluetooth message", invalid); }
             }
         } catch (Exception e) {
             BridgeStore.addLog("BT connect failed: " + e.getMessage());
         } finally {
+            timer.shutdownNow();
             if (sock != null) try { sock.close(); } catch (IOException ignored) {}
             peer = null;
-            clientOutput = null;
+            clientSession = null;
+            clientSecret = "";
             pending.values().forEach(f -> f.completeExceptionally(new IOException("Bluetooth disconnected")));
             cb.onDisconnected();
         }
     }
 
     /** Build and send a signed RPC request frame; returns reqId for correlation. */
-    private static void sendRequest(DataOutputStream dos, String secretHex,
-                                     String method, String path, String bodyJson, String reqId)
+    private static void sendRequest(BluetoothSession session, String method, String path, String bodyJson, String reqId)
             throws Exception {
-        long   tsMs  = System.currentTimeMillis();
-        String nonce = UUID.randomUUID().toString();
-        String body  = bodyJson == null ? "{}" : bodyJson;
-        String sig   = HmacAuth.sign(secretHex, method, path, tsMs, nonce,
-                body.getBytes(StandardCharsets.UTF_8));
-
         JSONObject frame = new JSONObject();
         frame.put("reqId",  reqId);
         frame.put("method", method);
         frame.put("path",   path);
-        frame.put("tsMs",   tsMs);
-        frame.put("nonce",  nonce);
-        frame.put("sig",    sig);
         frame.put("body",   bodyJson == null ? "{}" : bodyJson);
-        writeFrame(dos, frame.toString());
+        session.write(frame.toString());
 
     }
 
@@ -261,24 +267,4 @@ public class BluetoothLink {
 
     // ── Frame I/O ────────────────────────────────────────────────────────────
 
-    private static void writeFrame(DataOutputStream dos, String json) throws IOException {
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        dos.writeInt(bytes.length);
-        dos.write(bytes);
-        dos.flush();
-    }
-
-    /** Returns null on EOF. */
-    private static byte[] readFrame(DataInputStream dis) throws IOException {
-        int len;
-        try {
-            len = dis.readInt();
-        } catch (IOException e) {
-            return null; // EOF / disconnected
-        }
-        if (len <= 0 || len > 2 * 1024 * 1024) return null; // sanity
-        byte[] buf = new byte[len];
-        dis.readFully(buf);
-        return buf;
-    }
 }

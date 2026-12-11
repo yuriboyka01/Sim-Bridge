@@ -3,8 +3,6 @@ package com.nisanth.simbridge;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -100,8 +98,13 @@ public class MainActivity extends Activity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
-                // Grant RESOURCE_VIDEO_CAPTURE when CAMERA permission is granted
-                if (PackagedAssets.ORIGIN.equals(request.getOrigin().toString())
+                // Grant RESOURCE_VIDEO_CAPTURE when CAMERA permission is granted.
+                // WebView getOrigin() appends a trailing "/", so match scheme + authority.
+                Uri origin = request.getOrigin();
+                boolean trustedOrigin = origin != null
+                        && "https".equals(origin.getScheme())
+                        && "appassets.androidplatform.net".equals(origin.getEncodedAuthority());
+                if (trustedOrigin
                         && java.util.Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
                         && checkSelfPermission(Manifest.permission.CAMERA)
                         == PackageManager.PERMISSION_GRANTED) {
@@ -130,6 +133,21 @@ public class MainActivity extends Activity {
             mainHandler.post(() -> webView.evaluateJavascript(js, null));
         };
         BridgeStore.addListener(eventListener);
+
+        // Auto-start active mode service so user doesn't have to tap Start every time
+        String mode = BridgeStore.getMode(this);
+        if ("gateway".equals(mode) && !BridgeStore.gatewayRunning) {
+            try {
+                stopService(new Intent(this, ClientService.class));
+                startForegroundService(new Intent(this, GatewayService.class));
+            } catch (Exception ignored) {}
+        } else if ("client".equals(mode) && !BridgeStore.clientRunning
+                && (BridgeStore.getPeer(this).isPaired() || BridgeStore.getPendingPeer(this).isPaired())) {
+            try {
+                stopService(new Intent(this, GatewayService.class));
+                startForegroundService(new Intent(this, ClientService.class));
+            } catch (Exception ignored) {}
+        }
     }
 
     @Override
@@ -166,7 +184,7 @@ public class MainActivity extends Activity {
                 if (pageReady) {
                     String safe = JSONObject.quote(uri);
                     webView.post(() -> webView.evaluateJavascript(
-                            "window.onIncomingUpi && window.onIncomingUpi(" + safe + ")", null));
+                            "window.onIncomingUpi && window.onIncomingUpi(" + safe + ",true)", null));
                 }
             }
         }
@@ -211,6 +229,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMS && pageReady && webView != null) {
+            mainHandler.post(() -> webView.evaluateJavascript(
+                    "window.onPermissionsUpdated && window.onPermissionsUpdated()", null));
+        }
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_CONTACT && resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -230,18 +257,17 @@ public class MainActivity extends Activity {
         }
     }
 
-    // �� NativeBridge ����������������������������������������������������������
+    // ── NativeBridge ──────────────────────────────────────────────────────────
 
     public class NativeBridge {
 
-        // �� Config ������������������������������������������������������������
+        // ── Config ────────────────────────────────────────────────────────────
 
         @JavascriptInterface
         public String getConfig() {
             JSONObject o = new JSONObject();
             try {
                 o.put("mode",           BridgeStore.getMode(MainActivity.this));
-                o.put("pin",            BridgeStore.getPin(MainActivity.this));
                 o.put("gatewayIp",      BridgeStore.getGatewayIp(MainActivity.this));
                 o.put("upiApp",         BridgeStore.getPreferredUpiApp(MainActivity.this));
                 o.put("autoPushUpi",    BridgeStore.getAutoPushUpi(MainActivity.this));
@@ -250,6 +276,8 @@ public class MainActivity extends Activity {
                 o.put("autoBootClient", BridgeStore.getAutoBootClient(MainActivity.this));
                 o.put("localIp",        GatewayService.getLocalIpAddress());
                 o.put("gatewayRunning", BridgeStore.gatewayRunning);
+                o.put("gatewayReady", BridgeStore.gatewayReady);
+                o.put("gatewayError", BridgeStore.gatewayError);
                 o.put("clientRunning",  BridgeStore.clientRunning);
                 o.put("sseConnected",   BridgeStore.sseConnected);
                 o.put("deviceName",     android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
@@ -261,7 +289,8 @@ public class MainActivity extends Activity {
                 o.put("bluetoothMac",   BridgeStore.getBluetoothMac(MainActivity.this));
                 o.put("defaultSimSlot", BridgeStore.getDefaultSimSlot(MainActivity.this));
                 o.put("confirmBeforeCall", BridgeStore.getConfirmBeforeCall(MainActivity.this));
-                o.put("hasPairingSecret", !BridgeStore.getPairingSecret(MainActivity.this).isEmpty());
+                o.put("hasPairingSecret", BridgeStore.getPeer(MainActivity.this).isPaired());
+                o.put("pairingPending", BridgeStore.getPendingPeer(MainActivity.this).isPaired());
                 o.put("sessionEpoch",   BridgeStore.getSessionEpoch());
                 o.put("smsGranted",     checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
                                      && checkSelfPermission(Manifest.permission.SEND_SMS)    == PackageManager.PERMISSION_GRANTED);
@@ -275,11 +304,10 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void saveConfig(String mode, String ip, String pin, String upiApp,
+        public void saveConfig(String mode, String ip, String upiApp,
                                boolean autoPushUpi, boolean autoCopyOtp, boolean autoBootGateway) {
             if (mode   != null && !mode.isEmpty())   BridgeStore.setMode(MainActivity.this, mode);
-            if (ip     != null)                      BridgeStore.setGatewayIp(MainActivity.this, ip);
-            if (pin    != null && !pin.isEmpty())    BridgeStore.setPin(MainActivity.this, pin);
+            if (ip     != null && (ip.isEmpty() || DiscoveryHelper.isIpv4(ip))) BridgeStore.setGatewayIp(MainActivity.this, ip);
             if (upiApp != null && !upiApp.isEmpty()) BridgeStore.setPreferredUpiApp(MainActivity.this, upiApp);
             BridgeStore.setAutoPushUpi(MainActivity.this, autoPushUpi);
             BridgeStore.setAutoCopyOtp(MainActivity.this, autoCopyOtp);
@@ -303,33 +331,31 @@ public class MainActivity extends Activity {
         public String newEnrollment() { return GatewayTls.enrollment(GatewayService.getLocalIpAddress()); }
 
         @JavascriptInterface
-        public void trustGateway(String pin) {
-            if (pin.matches("[A-Za-z0-9_-]{43}"))
-                BridgeStore.prefs(MainActivity.this).edit().putString("gatewayTlsPin", pin).apply();
+        public void enrollGatewayAsync(String reqId, String ip, String pin, String token) {
+            if (!submitBackground(() -> sendNativeResult(reqId, GatewayRpc.enroll(MainActivity.this, ip, pin, token)))) {
+                sendBusy(reqId);
+            }
         }
 
         @JavascriptInterface
-        public void setPairingSecret(String hex) {
-            BridgeStore.setPairingSecret(MainActivity.this, hex == null ? "" : hex.trim());
+        public void discardEnrollmentAsync(String reqId) {
+            if (!submitBackground(() -> {
+                try {
+                    GatewayRpc.discardEnrollment(MainActivity.this);
+                    sendNativeResult(reqId, "{\"ok\":true}");
+                } catch (IllegalStateException failure) {
+                    sendNativeResult(reqId, "{\"ok\":false,\"error\":\"Could not remove pending pairing\"}");
+                }
+            })) sendBusy(reqId);
         }
 
-        // �� Async API call (non-blocking) �������������������������������������
+        // ── Async API call (non-blocking) ─────────────────────────────────────
 
         @JavascriptInterface
         public void apiCallAsync(String reqId, String method, String path, String bodyJson) {
-            String ip     = BridgeStore.getGatewayIp(MainActivity.this);
-            String secret = BridgeStore.getPairingSecret(MainActivity.this);
-
+            BridgeStore.Peer peer = BridgeStore.getPeer(MainActivity.this);
             java.util.concurrent.FutureTask<Void> task = new java.util.concurrent.FutureTask<>(() -> {
-                String result;
-                if (ip.isEmpty()) {
-                    result = "{\"ok\":false,\"error\":\"Gateway IP not set\"}";
-                } else {
-                    result = GatewayRpc.call(MainActivity.this, method, path, bodyJson, ip, secret);
-                }
-                String js = "window.__onNativeResult && window.__onNativeResult("
-                        + JSONObject.quote(reqId) + "," + JSONObject.quote(result) + ")";
-                mainHandler.post(() -> webView.evaluateJavascript(js, null));
+                sendNativeResult(reqId, GatewayRpc.call(MainActivity.this, peer, method, path, bodyJson));
                 return null;
             }) {
                 @Override protected void done() { pendingReqs.remove(reqId, this); }
@@ -348,43 +374,23 @@ public class MainActivity extends Activity {
             if (fut != null) fut.cancel(true);
         }
 
-        /** Legacy synchronous apiCall - kept for compatibility; avoid in UI thread. */
-        @JavascriptInterface
-        public String apiCall(String method, String path, String bodyJson) {
-            String ip     = BridgeStore.getGatewayIp(MainActivity.this);
-            String secret = BridgeStore.getPairingSecret(MainActivity.this);
-            if (ip.isEmpty()) return "{\"ok\":false,\"error\":\"Gateway IP not set\"}";
-            return GatewayRpc.call(MainActivity.this, method, path, bodyJson, ip, secret);
-        }
-
-        // �� Async gateway detect ����������������������������������������������
+        // ── Async gateway detect ──────────────────────────────────────────────
 
         @JavascriptInterface
         public void detectGatewayAsync(String reqId) {
             if (!submitBackground(() -> {
-                // 1. UDP beacon
-                String ip = DiscoveryHelper.receiveBeacon(GatewayService.UDP_PORT, 1600);
-                // 2. ConnectivityManager
-                if (ip == null) ip = DiscoveryHelper.getGatewayIpFromNetwork(MainActivity.this);
-                // 3. Fallback
-                if (ip == null) ip = "192.168.43.1";
-                final String found = ip;
-                mainHandler.post(() -> webView.evaluateJavascript(
-                        "window.__onNativeResult && window.__onNativeResult("
-                                + JSONObject.quote(reqId) + ", {\"ok\":true,\"ip\":"
-                                + JSONObject.quote(found) + "})", null));
+                BridgeStore.Peer peer = BridgeStore.getPeer(MainActivity.this);
+                String ip = DiscoveryHelper.verifiedAddress(MainActivity.this, peer);
+                if (ip != null && BridgeStore.updateVerifiedAddress(MainActivity.this, peer, ip)) {
+                    sendNativeResult(reqId, "{\"ok\":true,\"ip\":" + JSONObject.quote(ip) + "}");
+                } else {
+                    String message = peer.isPaired() ? "Paired gateway not found" : "Scan a gateway pairing QR first";
+                    sendNativeResult(reqId, "{\"ok\":false,\"error\":" + JSONObject.quote(message) + "}");
+                }
             })) sendBusy(reqId);
         }
 
-        /** Legacy synchronous detectGatewayIp. */
-        @JavascriptInterface
-        public String detectGatewayIp() {
-            String ip = DiscoveryHelper.receiveBeacon(GatewayService.UDP_PORT, 1600);
-            if (ip == null) ip = DiscoveryHelper.getGatewayIpFromNetwork(MainActivity.this);
-            return ip != null ? ip : "192.168.43.1";
-        }
-
-        // �� UPI / payees ������������������������������������������������������
+        // ── UPI / payees ──────────────────────────────────────────────────────
 
         @JavascriptInterface
         public String getPinnedPayees() { return BridgeStore.getPinnedPayees(MainActivity.this); }
@@ -401,7 +407,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void clearPendingUpi() { pendingUpiUri = ""; }
 
-        // �� Services ����������������������������������������������������������
+        // ── Services ──────────────────────────────────────────────────────────
 
         @JavascriptInterface
         public void startGateway() {
@@ -425,12 +431,12 @@ public class MainActivity extends Activity {
             stopService(new Intent(MainActivity.this, ClientService.class));
         }
 
-        // �� Logs ��������������������������������������������������������������
+        // ── Logs ──────────────────────────────────────────────────────────────
 
         @JavascriptInterface
         public String getGatewayLogs() { return BridgeStore.getLogsJson().toString(); }
 
-        // �� Contacts ����������������������������������������������������������
+        // ── Contacts ──────────────────────────────────────────────────────────
 
         @JavascriptInterface
         public String getContactsJson() {
@@ -466,13 +472,17 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void pickContact() {
             runOnUiThread(() -> {
-                Intent i = new Intent(Intent.ACTION_PICK,
-                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
-                startActivityForResult(i, REQ_CONTACT);
+                try {
+                    Intent i = new Intent(Intent.ACTION_PICK,
+                            ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
+                    startActivityForResult(i, REQ_CONTACT);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Contacts app unavailable", Toast.LENGTH_SHORT).show();
+                }
             });
         }
 
-        // �� Bluetooth devices �������������������������������������������������
+        // ── Bluetooth devices ─────────────────────────────────────────────────
 
         @JavascriptInterface
         public String getPairedBluetoothDevices() {
@@ -490,7 +500,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) { return "[]"; }
         }
 
-        // �� UI helpers ��������������������������������������������������������
+        // ── UI helpers ────────────────────────────────────────────────────────
 
         @JavascriptInterface
         public void haptic(String level) {
@@ -506,10 +516,8 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void copyText(String text) {
             runOnUiThread(() -> {
-                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("SimBridge", text));
-                    Toast.makeText(MainActivity.this, "Copied: " + text, Toast.LENGTH_SHORT).show();
+                if (SensitiveClipboard.copy(MainActivity.this, text)) {
+                    Toast.makeText(MainActivity.this, "Copied", Toast.LENGTH_SHORT).show();
                 }
             });
         }
@@ -519,7 +527,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
         }
 
-        // �� Permissions �������������������������������������������������������
+        // ── Permissions ───────────────────────────────────────────────────────
 
         @JavascriptInterface
         public void requestGatewayPermissions() {
@@ -559,9 +567,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openOverlaySettings() {
             runOnUiThread(() -> {
-                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(i);
+                try {
+                    Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Overlay settings not supported on this device", Toast.LENGTH_SHORT).show();
+                }
             });
         }
 
@@ -585,7 +597,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // �� Utilities �������������������������������������������������������������
+    // ── Utilities ─────────────────────────────────────────────────────────────
 
     private boolean submitBackground(Runnable work) {
         try { executor.execute(work); return true; }
@@ -593,8 +605,12 @@ public class MainActivity extends Activity {
     }
 
     private void sendBusy(String reqId) {
+        sendNativeResult(reqId, "{\"ok\":false,\"error\":\"Device busy. Try again.\"}");
+    }
+
+    private void sendNativeResult(String reqId, String result) {
         String js = "window.__onNativeResult && window.__onNativeResult(" + JSONObject.quote(reqId)
-                + ",{ok:false,error:'Device busy. Try again.'})";
-        mainHandler.post(() -> webView.evaluateJavascript(js, null));
+                + "," + JSONObject.quote(result) + ")";
+        mainHandler.post(() -> { if (!isDestroyed()) webView.evaluateJavascript(js, null); });
     }
 }

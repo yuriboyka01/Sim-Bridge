@@ -34,7 +34,6 @@ public class BridgeStore {
 
     // ── SmsItem ──────────────────────────────────────────────────────────────
     public static class SmsItem {
-        private java.util.BitSet sentParts;
         public final long   id;
         public final String from;
         public final String body;
@@ -88,8 +87,11 @@ public class BridgeStore {
     private static volatile String callerNumber = "";
     private static volatile long   callTs       = 0;
     private static volatile String sessionEpoch = UUID.randomUUID().toString();
+    private static long stateRevision;
 
     public static volatile boolean gatewayRunning = false;
+    public static volatile boolean gatewayReady;
+    public static volatile String gatewayError = "";
     public static volatile boolean clientRunning  = false;
     public static volatile boolean sseConnected   = false;
     public static volatile boolean mainActivityForeground = false;
@@ -109,9 +111,27 @@ public class BridgeStore {
     // ── Session epoch ────────────────────────────────────────────────────────
     public static synchronized String refreshSessionEpoch() {
         sessionEpoch = UUID.randomUUID().toString();
+        stateRevision = 0;
         return sessionEpoch;
     }
     public static String getSessionEpoch() { return sessionEpoch; }
+
+    static void setGatewayReady(boolean ready, String error) {
+        gatewayReady = ready;
+        gatewayError = error;
+        emitEvent("gateway_status", new JSONObject());
+    }
+
+    private static void publishStateChange(String type, JSONObject payload) throws org.json.JSONException {
+        payload.put("sessionEpoch", sessionEpoch).put("revision", ++stateRevision);
+        emitEvent(type, payload);
+    }
+
+    static synchronized JSONObject snapshot(Context context) throws org.json.JSONException {
+        return new JSONObject().put("ok", true).put("sessionEpoch", sessionEpoch).put("revision", stateRevision)
+                .put("sms", getSmsJson()).put("callState", callState).put("callerNumber", callerNumber)
+                .put("callTs", callTs).put("speakerOn", getSpeakerOn(context));
+    }
 
     // ── addSms (incoming) ────────────────────────────────────────────────────
     public static synchronized void addSms(String from, String body, long ts) {
@@ -129,7 +149,7 @@ public class BridgeStore {
         String safeBody = body == null ? "" : body;
         // dedup
         for (SmsItem item : smsList) {
-            if (item.from.equals(safeFrom) && item.body.equals(safeBody)
+            if (item.direction.equals(direction) && item.from.equals(safeFrom) && item.body.equals(safeBody)
                     && Math.abs(item.ts - ts) < 5000) {
                 return;
             }
@@ -139,57 +159,45 @@ public class BridgeStore {
         String badge    = OtpExtractor.extractTxnBadge(safeBody);
         SmsItem created = new SmsItem(nextSmsId++, safeFrom, safeBody, otp, ts,
                                       direction, status, simSlot, cat, badge);
-        smsList.add(0, created);
-        while (smsList.size() > MAX_SMS) smsList.remove(smsList.size() - 1);
+        cacheSms(created);
         addLog("SMS indexed");
         if (ctx != null) persistSmsId(ctx);
-        if (broadcast) emitEvent("sms", created.toJson());
-    }
-
-    static synchronized void recordSentPart(long id, int part, int count, boolean success) {
-        if (count < 1 || part < 0 || part >= count) return;
-        for (SmsItem item : smsList) {
-            if (item.id != id || !"sending".equals(item.status)) continue;
-            if (!success) {
-                updateSmsStatus(id, "failed");
-            } else {
-                if (item.sentParts == null) item.sentParts = new java.util.BitSet(count);
-                item.sentParts.set(part);
-                if (item.sentParts.cardinality() == count) updateSmsStatus(id, "sent");
-            }
-            return;
+        if (broadcast) {
+            try { publishStateChange("sms", created.toJson()); }
+            catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
     }
 
-    /** Update status of an outgoing SMS by id; emits sms_status event. */
-    public static synchronized void updateSmsStatus(long id, String status) {
-        for (int i = 0; i < smsList.size(); i++) {
-            SmsItem s = smsList.get(i);
-            if (s.id == id) {
-                SmsItem updated = new SmsItem(s.id, s.from, s.body, s.otp, s.ts,
-                                             s.direction, status, s.simSlot, s.category, s.txnBadge);
-                smsList.set(i, updated);
-                try {
-                    JSONObject ev = updated.toJson();
-                    emitEvent("sms_status", ev);
-                } catch (Exception ignored) {}
-                return;
-            }
-        }
+    static synchronized void restoreOutgoing(CommandJournal journal) {
+        for (SmsItem message : journal.recentOutgoing()) cacheSms(message);
     }
 
-    /** Add an outgoing SMS placeholder (status="sending") and return its id. */
-    public static synchronized long addOutgoingSms(Context ctx, String to, String body, int simSlot) {
-        if (ctx != null) initSmsId(ctx);
-        long id  = nextSmsId++;
-        String otp = OtpExtractor.extractOtp(body);
-        String cat = OtpExtractor.classifyCategory(body);
-        SmsItem item = new SmsItem(id, to, body, otp, System.currentTimeMillis(),
-                                   "out", "sending", simSlot, cat, "");
-        smsList.add(0, item);
+    private static void cacheSms(SmsItem message) {
+        smsList.removeIf(item -> item.id == message.id);
+        smsList.add(message);
+        smsList.sort(java.util.Comparator.comparingLong((SmsItem item) -> item.ts).thenComparingLong(item -> item.id).reversed());
         while (smsList.size() > MAX_SMS) smsList.remove(smsList.size() - 1);
-        if (ctx != null) persistSmsId(ctx);
-        emitEvent("sms", item.toJson());
+    }
+
+    static synchronized void recordSmsResult(CommandJournal journal, long id, int part, boolean success, String submissionError) {
+        SmsItem changed = journal.recordSmsResult(id, part, success, submissionError);
+        if (changed == null) return;
+        cacheSms(changed);
+        if (!gatewayRunning) return;
+        try { publishStateChange("sms_status", changed.toJson()); }
+        catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    static synchronized long addOutgoingSms(Context ctx, CommandJournal journal, String operationId,
+                                            String to, String body, int simSlot, int parts) {
+        initSmsId(ctx);
+        long id = nextSmsId++;
+        if (!prefs(ctx).edit().putLong("last_sms_id", id).commit()) throw new IllegalStateException("Cannot reserve SMS ID");
+        SmsItem item = new SmsItem(id, to, body, "", System.currentTimeMillis(), "out", "sending", simSlot, "general", "");
+        journal.addOutgoing(item, operationId, parts);
+        cacheSms(item);
+        try { publishStateChange("sms", item.toJson()); }
+        catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         return id;
     }
 
@@ -214,7 +222,7 @@ public class BridgeStore {
             ev.put("callState",    callState);
             ev.put("callerNumber", callerNumber);
             ev.put("callTs",       callTs);
-            emitEvent("call", ev);
+            publishStateChange("call", ev);
         } catch (Exception ignored) {}
     }
 
@@ -247,27 +255,99 @@ public class BridgeStore {
     }
 
     public static String  getMode(Context ctx)                 { return prefs(ctx).getString("mode", "client"); }
-    public static void    setMode(Context ctx, String mode)    { prefs(ctx).edit().putString("mode", mode).apply(); }
+    public static synchronized void setMode(Context ctx, String mode) {
+        migratePairing(prefs(ctx));
+        prefs(ctx).edit().putString("mode", mode).apply();
+    }
 
-    public static synchronized String getPin(Context ctx) {
-        String pin = prefs(ctx).getString("pin", "");
-        if (pin.isEmpty() || "2902".equals(pin)) {
-            pin = String.format(java.util.Locale.US, "%06d", new java.security.SecureRandom().nextInt(1000000));
-            prefs(ctx).edit().putString("pin", pin).apply();
+    static final class Peer {
+        final String ip, pin, secret;
+        Peer(String ip, String pin, String secret) { this.ip = ip; this.pin = pin; this.secret = secret; }
+        boolean isPaired() { return !pin.isEmpty() && !secret.isEmpty(); }
+    }
+
+    private static void migratePairing(SharedPreferences preferences) {
+        if (!preferences.contains("tlsPairingSecret")) return;
+        boolean gatewayMode = "gateway".equals(preferences.getString("mode", "client"));
+        boolean previouslyClient = !preferences.getString("gatewayTlsPin", "").isEmpty();
+        String key = gatewayMode ? "gatewayPairingSecret" : "clientPairingSecret";
+        SharedPreferences.Editor editor = preferences.edit().remove("tlsPairingSecret");
+        if (gatewayMode != previouslyClient && !preferences.contains(key)) {
+            editor.putString(key, preferences.getString("tlsPairingSecret", ""));
         }
-        return pin;
+        if (!editor.commit()) throw new IllegalStateException("Cannot migrate pairing credentials");
     }
 
-    public static synchronized void setPin(Context ctx, String value) {
-        String pin = value == null ? "" : value.trim();
-        if (!pin.isEmpty() && !"2902".equals(pin)) prefs(ctx).edit().putString("pin", pin).apply();
+    static synchronized Peer getPeer(Context context) {
+        SharedPreferences preferences = prefs(context);
+        migratePairing(preferences);
+        return new Peer(preferences.getString("gateway_ip", ""), preferences.getString("gatewayTlsPin", ""),
+                preferences.getString("clientPairingSecret", ""));
     }
 
-    public static String  getPairingSecret(Context ctx)        { return prefs(ctx).getString("tlsPairingSecret", ""); }
-    public static void    setPairingSecret(Context ctx, String hex) { prefs(ctx).edit().putString("tlsPairingSecret", hex).apply(); }
+    static synchronized String getGatewayPairingSecret(Context context) {
+        SharedPreferences preferences = prefs(context);
+        migratePairing(preferences);
+        return preferences.getString("gatewayPairingSecret", "");
+    }
 
-    public static String  getGatewayIp(Context ctx)            { return prefs(ctx).getString("gateway_ip", "192.168.43.1"); }
-    public static void    setGatewayIp(Context ctx, String ip) { prefs(ctx).edit().putString("gateway_ip", ip == null ? "" : ip.trim()).apply(); }
+    static synchronized Peer getPendingPeer(Context context) {
+        SharedPreferences preferences = prefs(context);
+        return new Peer(preferences.getString("pendingGatewayIp", ""), preferences.getString("pendingGatewayPin", ""),
+                preferences.getString("pendingGatewaySecret", ""));
+    }
+
+    static synchronized void stagePeer(Context context, Peer peer) {
+        SharedPreferences preferences = prefs(context);
+        Peer previous = getPendingPeer(context);
+        if (!savePendingPeer(preferences.edit(), peer).commit()) {
+            savePendingPeer(preferences.edit(), previous).commit();
+            throw new IllegalStateException("Cannot save pending pairing");
+        }
+    }
+
+    static synchronized void finishPairing(Context context, Peer peer) {
+        Peer previous = getPeer(context);
+        SharedPreferences preferences = prefs(context);
+        if (!savePeer(clearPendingPeer(preferences.edit()), peer).commit()) {
+            savePendingPeer(savePeer(preferences.edit(), previous), peer).commit();
+            throw new IllegalStateException("Cannot save gateway pairing");
+        }
+    }
+
+    static synchronized void discardPendingPeer(Context context) {
+        Peer previous = getPendingPeer(context);
+        SharedPreferences preferences = prefs(context);
+        if (!clearPendingPeer(preferences.edit()).commit()) {
+            savePendingPeer(preferences.edit(), previous).commit();
+            throw new IllegalStateException("Cannot remove pending pairing");
+        }
+    }
+
+    private static SharedPreferences.Editor savePeer(SharedPreferences.Editor editor, Peer peer) {
+        return editor.putString("gateway_ip", peer.ip).putString("gatewayTlsPin", peer.pin).putString("clientPairingSecret", peer.secret);
+    }
+
+    private static SharedPreferences.Editor savePendingPeer(SharedPreferences.Editor editor, Peer peer) {
+        return peer.isPaired() ? editor.putString("pendingGatewayIp", peer.ip).putString("pendingGatewayPin", peer.pin)
+                .putString("pendingGatewaySecret", peer.secret) : clearPendingPeer(editor);
+    }
+
+    private static SharedPreferences.Editor clearPendingPeer(SharedPreferences.Editor editor) {
+        return editor.remove("pendingGatewayIp").remove("pendingGatewayPin").remove("pendingGatewaySecret");
+    }
+
+    public static String  getGatewayIp(Context ctx)            { return prefs(ctx).getString("gateway_ip", ""); }
+    public static synchronized void setGatewayIp(Context ctx, String ip) {
+        prefs(ctx).edit().putString("gateway_ip", ip == null ? "" : ip.trim()).apply();
+    }
+
+    static synchronized boolean updateVerifiedAddress(Context context, Peer original, String address) {
+        Peer current = getPeer(context);
+        if (!current.pin.equals(original.pin) || !current.secret.equals(original.secret) || !current.ip.equals(original.ip)) return false;
+        setGatewayIp(context, address);
+        return true;
+    }
 
     public static String  getBluetoothMac(Context ctx)         { return prefs(ctx).getString("bluetoothMac", ""); }
     public static void    setBluetoothMac(Context ctx, String mac) { prefs(ctx).edit().putString("bluetoothMac", mac).apply(); }
@@ -290,8 +370,8 @@ public class BridgeStore {
     public static boolean getAutoPushUpi(Context ctx)          { return prefs(ctx).getBoolean("auto_push_upi", true); }
     public static void    setAutoPushUpi(Context ctx, boolean v){ prefs(ctx).edit().putBoolean("auto_push_upi", v).apply(); }
 
-    public static boolean getAutoCopyOtp(Context ctx)          { return prefs(ctx).getBoolean("auto_copy_otp", true); }
-    public static void    setAutoCopyOtp(Context ctx, boolean v){ prefs(ctx).edit().putBoolean("auto_copy_otp", v).apply(); }
+    public static boolean getAutoCopyOtp(Context ctx)          { return prefs(ctx).getBoolean("auto_copy_otp_opt_in", false); }
+    public static void    setAutoCopyOtp(Context ctx, boolean v){ prefs(ctx).edit().putBoolean("auto_copy_otp_opt_in", v).apply(); }
 
     public static boolean getAutoBootGateway(Context ctx)      { return prefs(ctx).getBoolean("auto_boot_gateway", true); }
     public static void    setAutoBootGateway(Context ctx, boolean v){ prefs(ctx).edit().putBoolean("auto_boot_gateway", v).apply(); }
@@ -300,7 +380,11 @@ public class BridgeStore {
     public static void    setAutoBootClient(Context ctx, boolean v){ prefs(ctx).edit().putBoolean("auto_boot_client", v).apply(); }
 
     public static boolean getSpeakerOn(Context ctx)            { return prefs(ctx).getBoolean("speakerOn", false); }
-    public static void    setSpeakerOn(Context ctx, boolean v) { prefs(ctx).edit().putBoolean("speakerOn", v).apply(); }
+    public static synchronized void setSpeakerOn(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean("speakerOn", v).apply();
+        try { publishStateChange("speaker", new JSONObject().put("speakerOn", v)); }
+        catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+    }
 
     public static boolean getConfirmBeforeCall(Context ctx)    { return prefs(ctx).getBoolean("confirmBeforeCall", false); }
     public static void    setConfirmBeforeCall(Context ctx, boolean v){ prefs(ctx).edit().putBoolean("confirmBeforeCall", v).apply(); }

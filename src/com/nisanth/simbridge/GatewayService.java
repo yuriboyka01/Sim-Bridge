@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ComponentName;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.database.Cursor;
@@ -42,6 +43,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -66,12 +68,16 @@ public class GatewayService extends Service {
     private volatile boolean running = false;
     private volatile ServerSocket serverSocket;
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
-    private final Semaphore streams = new Semaphore(2);
+    private final ConcurrentHashMap<Socket, String> eventStreams = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<InetAddress, Integer> unauthenticated = new ConcurrentHashMap<>();
+    private final java.util.concurrent.ScheduledThreadPoolExecutor deadlines = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
     private CommandJournal journal;
     private Thread startupThread;
     private Thread beaconThread;
     private final BluetoothLink bluetooth = new BluetoothLink();
-    private ExecutorService threadPool;
+    private ExecutorService authenticationPool;
+    private ExecutorService commandPool;
+    private ExecutorService streamPool;
 
     // Find alarm
     private Ringtone activeAlarm;
@@ -80,13 +86,16 @@ public class GatewayService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (!running) {
-            journal = new CommandJournal(getApplicationContext());
+            journal = CommandJournal.get(this);
             running = true;
             BridgeStore.gatewayRunning = true;
+            BridgeStore.setGatewayReady(false, "");
             BridgeStore.initSmsId(this);
             String epoch = BridgeStore.refreshSessionEpoch();
             startForegroundNotification();
             startupThread = new Thread(() -> {
+                try { BridgeStore.restoreOutgoing(journal); }
+                catch (RuntimeException failure) { BridgeStore.addLog("Outgoing SMS history unavailable"); }
                 loadRecentSms();
                 synchronized (this) {
                     if (!running) return;
@@ -94,7 +103,7 @@ public class GatewayService extends Service {
                     startUdpBeacon();
                     startBluetoothServer();
                 }
-                BridgeStore.addLog("Gateway ready � epoch " + epoch.substring(0, 8));
+                BridgeStore.addLog("Gateway initialized \u2022 epoch " + epoch.substring(0, 8));
             }, "gateway-start");
             startupThread.start();
         }
@@ -105,21 +114,31 @@ public class GatewayService extends Service {
     public synchronized void onDestroy() {
         running = false;
         BridgeStore.gatewayRunning = false;
+        BridgeStore.setGatewayReady(false, "");
         stopFindAlarm();
         if (startupThread != null) startupThread.interrupt();
         if (beaconThread != null) beaconThread.interrupt();
         bluetooth.stop();
-        if (threadPool != null) threadPool.shutdownNow();
         for (Socket client : clients) closeSocket(client);
         try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
+        if (authenticationPool != null) authenticationPool.shutdownNow();
+        if (commandPool != null) commandPool.shutdownNow();
+        if (streamPool != null) streamPool.shutdownNow();
+        deadlines.shutdownNow();
         BridgeStore.addLog("Gateway stopped");
         super.onDestroy();
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        BridgeStore.addLog("Gateway FGS timeout reached; stopping cleanly");
+        stopSelf();
+    }
+
+    @Override
     public IBinder onBind(Intent intent) { return null; }
 
-    // �� Foreground notification �����������������������������������������������
+    // ── Foreground notification ───────────────────────────────────────────────
 
     private void startForegroundNotification() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -132,15 +151,18 @@ public class GatewayService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("SimBridge Gateway Active")
-                .setContentText("HTTP+SSE live � " + getLocalIpAddress() + ":" + HTTP_PORT)
+                .setContentText("Preparing gateway")
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
         if (Build.VERSION.SDK_INT >= 30) {
-            startForeground(NOTIF_ID, notif,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+            if (Build.VERSION.SDK_INT < 31 || checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+                    == PackageManager.PERMISSION_GRANTED) {
+                fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+            }
+            startForeground(NOTIF_ID, notif, fgsType);
         } else if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
@@ -148,7 +170,7 @@ public class GatewayService extends Service {
         }
     }
 
-    // �� HMAC + pairing ��������������������������������������������������������
+    // ── HMAC + pairing ────────────────────────────────────────────────────────
 
     private synchronized HmacAuth getOrCreateHmac() {
         if (hmac == null) hmac = new HmacAuth();
@@ -156,11 +178,11 @@ public class GatewayService extends Service {
     }
 
     private synchronized RateLimiter getPairLimiter() {
-        if (pairLimiter == null) pairLimiter = new RateLimiter(5, 60_000);
+        if (pairLimiter == null) pairLimiter = new RateLimiter(5, 60_000, android.os.SystemClock::elapsedRealtime);
         return pairLimiter;
     }
 
-    // �� SMS loading �����������������������������������������������������������
+    // ── SMS loading ───────────────────────────────────────────────────────────
 
     private void loadRecentSms() {
         if (checkSelfPermission(android.Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED)
@@ -197,38 +219,92 @@ public class GatewayService extends Service {
         }
     }
 
-    // �� Servers ���������������������������������������������������������������
+    // ── Servers ───────────────────────────────────────────────────────────────
 
     private void startHttpServer() {
-        threadPool = new ThreadPoolExecutor(8, 8, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16));
+        authenticationPool = new ThreadPoolExecutor(4, 4, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8));
+        commandPool = new ThreadPoolExecutor(6, 6, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16));
+        streamPool = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>());
+        deadlines.setRemoveOnCancelPolicy(true);
         new Thread(() -> {
             try (ServerSocket listener = GatewayTls.listen()) {
                 serverSocket = listener;
                 if (!running) return;
-                serverSocket.setReuseAddress(true);
-                serverSocket.bind(new java.net.InetSocketAddress(HTTP_PORT));
+                listener.setReuseAddress(true);
+                listener.bind(new java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), HTTP_PORT));
+                synchronized (this) {
+                    if (!running) return;
+                    updateGatewayStatus(true, "");
+                }
                 while (running) {
-                    try {
-                        Socket client = serverSocket.accept();
-                        clients.add(client);
-                        try {
-                            if (!running) throw new RejectedExecutionException();
-                            threadPool.execute(() -> {
-                                try { handleClient(client); }
-                                finally { clients.remove(client); }
-                            });
-                        } catch (RejectedExecutionException full) {
-                            clients.remove(client);
-                            closeSocket(client);
-                        }
-                    } catch (Exception e) {
-                        if (running) BridgeStore.addLog("HTTP accept err: " + e.getMessage());
-                    }
+                    admitConnection(listener.accept());
                 }
             } catch (Exception e) {
-                if (running) BridgeStore.addLog("HTTP bind err: " + e.getMessage());
+                synchronized (this) {
+                    if (running) {
+                        updateGatewayStatus(false, "HTTPS listener unavailable");
+                        BridgeStore.addLog("HTTPS listener failed: " + e.getClass().getSimpleName());
+                    }
+                }
             }
         }, "gateway-http").start();
+    }
+
+    private void updateGatewayStatus(boolean ready, String error) {
+        BridgeStore.setGatewayReady(ready, error);
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("SimBridge Gateway")
+                .setContentText(ready ? "HTTPS live \u2022 " + getLocalIpAddress() + ":" + HTTP_PORT : error)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentIntent(open).setOngoing(true).build();
+        manager.notify(NOTIF_ID, notification);
+    }
+
+    private void admitConnection(Socket socket) {
+        InetAddress address = socket.getInetAddress();
+        java.util.concurrent.atomic.AtomicBoolean admitted = new java.util.concurrent.atomic.AtomicBoolean();
+        unauthenticated.compute(address, (ignored, count) -> {
+            if (count != null && count >= 2) return count;
+            admitted.set(true);
+            return count == null ? 1 : count + 1;
+        });
+        if (!admitted.get()) { closeSocket(socket); return; }
+        clients.add(socket);
+        java.util.concurrent.ScheduledFuture<?> timeout = null;
+        try {
+            if (!running) throw new RejectedExecutionException();
+            long expires = android.os.SystemClock.elapsedRealtime() + 5000L;
+            timeout = deadlines.schedule(() -> closeSocket(socket), 5, TimeUnit.SECONDS);
+            java.util.concurrent.ScheduledFuture<?> deadline = timeout;
+            authenticationPool.execute(() -> {
+                boolean handedOff = false;
+                try {
+                    if (!socket.isClosed()) handedOff = authenticateConnection(socket, deadline, expires);
+                } finally {
+                    releaseAdmission(address);
+                    if (!handedOff) {
+                        deadline.cancel(false);
+                        finishConnection(socket);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            if (timeout != null) timeout.cancel(false);
+            releaseAdmission(address);
+            finishConnection(socket);
+        }
+    }
+
+    private void releaseAdmission(InetAddress address) {
+        unauthenticated.computeIfPresent(address, (ignored, count) -> count == 1 ? null : count - 1);
+    }
+
+    private void finishConnection(Socket socket) {
+        closeSocket(socket);
+        clients.remove(socket);
     }
 
     private void startUdpBeacon() {
@@ -245,16 +321,14 @@ public class GatewayService extends Service {
         BluetoothAdapter adapter = bm.getAdapter();
         if (adapter == null || !adapter.isEnabled()) return;
         new Thread(() -> {
-            HmacAuth localHmac = getOrCreateHmac();
-            if (localHmac == null) return;
-            bluetooth.acceptLoop(adapter, localHmac, () -> BridgeStore.getPairingSecret(this), this::routeRequest);
+            bluetooth.acceptLoop(adapter, () -> BridgeStore.getGatewayPairingSecret(this), this::routeRequest);
         }, "gateway-bt").start();
     }
 
-    // �� HTTP request handling �������������������������������������������������
+    // ── HTTP request handling ─────────────────────────────────────────────────
 
-    private void handleClient(Socket sock) {
-        try (Socket s = sock) {
+    private boolean authenticateConnection(Socket s, java.util.concurrent.ScheduledFuture<?> deadline, long expires) {
+        try {
             s.setSoTimeout(5000);
             DataInputStream input = new DataInputStream(new BufferedInputStream(s.getInputStream()));
             HttpFraming request;
@@ -262,18 +336,19 @@ public class GatewayService extends Service {
                 request = HttpFraming.read(input);
             } catch (IOException malformed) {
                 sendJson(s.getOutputStream(), 400, "{\"ok\":false,\"error\":\"Invalid HTTP request\"}");
-                return;
+                return false;
             }
             String method = request.method;
             String path = request.path;
             String bodyStr = new String(request.body, StandardCharsets.UTF_8);
+            if (android.os.SystemClock.elapsedRealtime() >= expires) return false;
 
             if ("OPTIONS".equalsIgnoreCase(method)) {
                 sendJson(s.getOutputStream(), 200, "{\"ok\":true}");
-                return;
+                return false;
             }
 
-            // /api/ping - no auth
+            // /api/ping — no auth
             if (path.equals("/api/ping")) {
                 JSONObject res = new JSONObject();
                 res.put("ok", true);
@@ -281,74 +356,97 @@ public class GatewayService extends Service {
                 res.put("ip", getLocalIpAddress());
                 res.put("sessionEpoch", BridgeStore.getSessionEpoch());
                 sendJson(s.getOutputStream(), 200, res.toString());
-                return;
+                return false;
             }
 
-            // /api/pair - PIN + RateLimiter only (no HMAC yet)
+            // QR enrollment prepares a candidate. A separate signed request activates it.
             if ("POST".equalsIgnoreCase(method) && path.equals("/api/pair")) {
-                handlePair(s.getOutputStream(), bodyStr);
-                return;
+                handlePair(s.getOutputStream(), bodyStr, s.getInetAddress().getHostAddress());
+                return false;
+            }
+            if ("POST".equals(method) && path.equals("/api/pair/activate")) {
+                int activated = GatewayTls.activateEnrollment(this, request.signature, request.body);
+                if (activated > 0) {
+                    bluetooth.disconnectPeer();
+                    String installed = BridgeStore.getGatewayPairingSecret(this);
+                    eventStreams.forEach((socket, previous) -> { if (!installed.equals(previous)) closeSocket(socket); });
+                }
+                if (activated == -2) sendJson(s.getOutputStream(), 503, "{\"ok\":false,\"error\":\"Cannot save pairing yet\"}");
+                else if (activated == -1) sendJson(s.getOutputStream(), 401, "{\"ok\":false,\"error\":\"Enrollment expired. Scan a new QR.\"}");
+                else sendJson(s.getOutputStream(), 200, "{\"ok\":true}");
+                return false;
             }
 
-            // All other /api/* - HMAC required
-            String secret = BridgeStore.getPairingSecret(this);
+            // All other /api/* — HMAC required
+            String secret = BridgeStore.getGatewayPairingSecret(this);
             if (secret.isEmpty()) {
                 sendJson(s.getOutputStream(), 401,
                         "{\"ok\":false,\"error\":\"Device not paired\"}");
-                return;
+                return false;
             }
             HmacAuth auth = getOrCreateHmac();
             if (!auth.verify(secret, method, path, request.timestamp, request.nonce, request.signature, request.body)) {
                 sendJson(s.getOutputStream(), 401,
                         "{\"ok\":false,\"error\":\"HMAC verification failed\"}");
-                return;
+                return false;
             }
 
-            if ("GET".equalsIgnoreCase(method) && path.equals("/api/events")) {
-                if (!streams.tryAcquire()) {
-                    sendJson(s.getOutputStream(), 503, "{\"ok\":false,\"error\":\"Stream limit reached\"}");
-                    return;
-                }
-                try { handleSseStream(s, secret); }
-                finally { streams.release(); }
-                return;
+            boolean stream = "GET".equals(method) && path.equals("/api/events");
+            ExecutorService worker = stream ? streamPool : commandPool;
+            try {
+                worker.execute(() -> {
+                    if (android.os.SystemClock.elapsedRealtime() >= expires || !deadline.cancel(false) || s.isClosed()) {
+                        finishConnection(s);
+                        return;
+                    }
+                    try {
+                        if (!running || !secret.equals(BridgeStore.getGatewayPairingSecret(this))) {
+                            sendJson(s.getOutputStream(), 401, "{\"ok\":false,\"error\":\"Pairing changed\"}");
+                        } else if (stream) {
+                            eventStreams.put(s, secret);
+                            handleSseStream(s, secret);
+                        } else {
+                            JSONObject response = routeRequest(method, path, bodyStr);
+                            sendJson(s.getOutputStream(), 200, response.toString());
+                        }
+                    } catch (Exception e) {
+                        if (running) BridgeStore.addLog("HTTPS response failed: " + e.getClass().getSimpleName());
+                    } finally { eventStreams.remove(s); finishConnection(s); }
+                });
+                return true;
+            } catch (RejectedExecutionException busy) {
+                sendJson(s.getOutputStream(), 503, "{\"ok\":false,\"error\":\"Gateway is busy\"}");
             }
-
-            JSONObject resp = routeRequest(method, path, bodyStr);
-            sendJson(s.getOutputStream(), 200, resp.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            // Incomplete or disconnected pre-authentication traffic needs no per-peer log entry.
+        }
+        return false;
     }
 
-    private void handlePair(OutputStream os, String bodyStr) throws Exception {
+    private void handlePair(OutputStream os, String bodyStr, String clientKey) throws Exception {
         RateLimiter rl  = getPairLimiter();
-        String clientKey = "pair"; // global pair key
         if (rl.isLockedOut(clientKey)) {
             sendJson(os, 429, "{\"ok\":false,\"error\":\"Too many attempts. Wait 60s.\"}");
             return;
         }
         JSONObject req = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
-        String pin     = req.optString("token", "");
+        String secret = GatewayTls.prepareEnrollment(this, req.optString("token", ""));
 
-        if (!GatewayTls.consume(pin)) {
+        if (secret.isEmpty()) {
             rl.recordFailure(clientKey);
             sendJson(os, 401, "{\"ok\":false,\"error\":\"Pairing QR expired or already used\"}");
             return;
         }
         rl.reset(clientKey);
-        // Generate new pairing secret
-        String secret = HmacAuth.generateSecretHex();
-        BridgeStore.setPairingSecret(this, secret);
-        bluetooth.disconnectPeer();
-        getOrCreateHmac();
         JSONObject resp = new JSONObject();
         resp.put("ok", true);
+        resp.put("prepared", true);
         resp.put("secret", secret);
         resp.put("sessionEpoch", BridgeStore.getSessionEpoch());
-        BridgeStore.addLog("Paired successfully");
         sendJson(os, 200, resp.toString());
     }
 
-    // �� SSE stream ������������������������������������������������������������
+    // ── SSE stream ────────────────────────────────────────────────────────────
 
     private void handleSseStream(Socket s, String sessionSecret) {
         final OutputStream os;
@@ -371,7 +469,7 @@ public class GatewayService extends Service {
         try {
             String frame = sseFrame("state", buildFullState().toString());
             long telemetryAt = android.os.SystemClock.elapsedRealtime() + 12000;
-            while (running && !s.isClosed() && sessionSecret.equals(BridgeStore.getPairingSecret(this))) {
+            while (running && !s.isClosed() && sessionSecret.equals(BridgeStore.getGatewayPairingSecret(this))) {
                 if (frame != null) {
                     os.write(frame.getBytes(StandardCharsets.UTF_8));
                     os.flush();
@@ -391,7 +489,7 @@ public class GatewayService extends Service {
         }
     }
 
-    // �� Route �����������������������������������������������������������������
+    // ── Route ─────────────────────────────────────────────────────────────────
 
     private JSONObject routeRequest(String method, String path, String bodyStr) {
         if (!"POST".equals(method)) return executeRoute(method, path, bodyStr);
@@ -415,24 +513,25 @@ public class GatewayService extends Service {
             JSONObject req = (bodyStr == null || bodyStr.isEmpty())
                     ? new JSONObject() : new JSONObject(bodyStr);
 
-            // �� Call dial ��������������������������������������������������
+            // ── Call dial ──────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/call/dial")) {
                 String num     = req.optString("number", "").trim();
-                int    simSlot = req.optInt("simSlot", -1);
+                int    simSlot = requestedSimSlot(req);
                 if (num.isEmpty()) { out.put("ok", false); out.put("error", "Empty number"); return out; }
-                wakeScreenBriefly();
-                Intent callIntent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(num)));
-                callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (simSlot >= 0) {
-                    PhoneAccountHandle handle = getPhoneAccountHandle(simSlot);
-                    if (handle != null) callIntent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle);
+                TelecomManager telecom = getSystemService(TelecomManager.class);
+                if (telecom == null) throw new IllegalStateException("Calling is unavailable");
+                android.os.Bundle extras = new android.os.Bundle();
+                if (simSlot != -1) {
+                    PhoneAccountHandle account = getPhoneAccountHandle(telecom, requireSubscription(simSlot));
+                    extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, account);
                 }
-                startActivity(callIntent);
+                wakeScreenBriefly();
+                telecom.placeCall(Uri.fromParts("tel", num, null), extras);
                 BridgeStore.addLog("Dialing" + (simSlot >= 0 ? " [SIM" + (simSlot+1) + "]" : ""));
                 out.put("ok", true); return out;
             }
 
-            // �� Call answer ������������������������������������������������
+            // ── Call answer ────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/call/answer")) {
                 TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
                 if (tm != null && checkSelfPermission(android.Manifest.permission.ANSWER_PHONE_CALLS)
@@ -444,7 +543,7 @@ public class GatewayService extends Service {
                 return out;
             }
 
-            // �� Call end ���������������������������������������������������
+            // ── Call end ───────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/call/end")) {
                 TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
                 if (tm != null && Build.VERSION.SDK_INT >= 28
@@ -457,7 +556,7 @@ public class GatewayService extends Service {
                 return out;
             }
 
-            // �� Reject with SMS ��������������������������������������������
+            // ── Reject with SMS ────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/call/reject_sms")) {
                 String smsBody = req.optString("body", "Can't talk right now, will call back.");
                 String caller  = BridgeStore.getCallerNumber();
@@ -477,20 +576,21 @@ public class GatewayService extends Service {
                 out.put("ok", true); return out;
             }
 
-            // �� Call forward �����������������������������������������������
+            // ── Call forward ───────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/call/forward")) {
-                boolean enable = req.optBoolean("enable", true);
-                String  target = req.optString("number", "").trim();
-                String  ussd   = enable && !target.isEmpty() ? "*21*" + target + "#" : "#21#";
+                Object operation = req.opt("enable");
+                if (!(operation instanceof Boolean)) throw new IllegalArgumentException("Choose enable or disable");
+                boolean enable = (Boolean) operation;
+                String ussd = com.nisanth.simbridge.core.TelephonyCommands.forwardingCode(enable, req.optString("number", ""));
                 wakeScreenBriefly();
                 Intent fwd = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(ussd)));
                 fwd.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(fwd);
                 BridgeStore.addLog("Call forwarding requested");
-                out.put("ok", true); out.put("ussd", ussd); return out;
+                out.put("ok", true); out.put("status", "submitted"); return out;
             }
 
-            // �� Speaker ����������������������������������������������������
+            // ── Speaker ────────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/call/speaker")) {
                 boolean on = req.optBoolean("on", false);
                 AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
@@ -510,23 +610,28 @@ public class GatewayService extends Service {
                 return out;
             }
 
-            // �� SMS send ���������������������������������������������������
+            // ── SMS send ───────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/sms/send")) {
-                String to      = req.optString("to", "").trim();
+                String to      = com.nisanth.simbridge.core.ContactNormalizer.normalize(req.optString("to", ""));
                 String text    = req.optString("body", "").trim();
-                int    simSlot = req.optInt("simSlot", -1);
+                int    simSlot = requestedSimSlot(req);
                 if (to.isEmpty() || text.isEmpty()) {
                     out.put("ok", false); out.put("error", "Recipient and message required"); return out;
                 }
-                long smsId = BridgeStore.addOutgoingSms(this, to, text, simSlot);
+                SubscriptionInfo subscription = simSlot == -1 ? requireDefaultSmsSubscription() : requireSubscription(simSlot);
+                SmsManager sm = smsManagerFor(subscription.getSubscriptionId());
+                ArrayList<String> parts = sm.divideMessage(text);
+                if (parts.isEmpty() || parts.size() > com.nisanth.simbridge.core.SmsSendResult.MAX_PARTS) {
+                    throw new IllegalArgumentException("Message exceeds 20 SMS parts");
+                }
+                long smsId = BridgeStore.addOutgoingSms(this, journal, req.getString("operationId"),
+                        to, text, subscription.getSimSlotIndex(), parts.size());
                 try {
-                    SmsManager sm = getSmsMgr(simSlot);
-                    ArrayList<String> parts = sm.divideMessage(text);
                     ArrayList<PendingIntent> sent = new ArrayList<>(parts.size());
                     for (int part = 0; part < parts.size(); part++) {
                         Intent callback = new Intent(this, SmsSentReceiver.class)
                                 .setData(Uri.parse("simbridge-sent://sms/" + smsId + "/" + part))
-                                .putExtra("smsId", smsId).putExtra("part", part).putExtra("count", parts.size());
+                                .putExtra("smsId", smsId).putExtra("part", part);
                         sent.add(PendingIntent.getBroadcast(this, 0, callback,
                                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT));
                     }
@@ -535,30 +640,42 @@ public class GatewayService extends Service {
                     BridgeStore.addLog("SMS submitted");
                     out.put("ok", true); out.put("smsId", smsId);
                 } catch (Exception e) {
-                    BridgeStore.updateSmsStatus(smsId, "failed");
-                    out.put("ok", false); out.put("error", e.getMessage());
+                    boolean rejected = e instanceof IllegalArgumentException || e instanceof SecurityException;
+                    BridgeStore.recordSmsResult(journal, smsId, -1, false, rejected ? "failed" : "unknown");
+                    out.put("ok", false).put("uncertain", !rejected).put("smsId", smsId)
+                            .put("error", rejected ? "Android rejected the SMS" : "Check gateway SMS status before retrying");
                 }
                 return out;
             }
 
-            // �� UPI pay ����������������������������������������������������
+            // ── UPI pay ────────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/upi/pay")) {
-                String uriStr = req.optString("uri", "").trim();
+                String uriStr = com.nisanth.simbridge.core.UpiUriHelper.validatePayment(req.optString("uri", ""));
                 String app    = req.optString("app", "any").trim().toLowerCase(Locale.ROOT);
-                if (!uriStr.startsWith("upi://")) {
-                    out.put("ok", false); out.put("error", "URI must start with upi://"); return out;
+                Intent upiIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
+                String pkg = resolveUpiPackage(app);
+                if (pkg != null) {
+                    upiIntent.setPackage(pkg);
+                    if (upiIntent.resolveActivity(getPackageManager()) == null) {
+                        throw new IllegalStateException("The selected payment app is unavailable on the gateway");
+                    }
+                } else if ("any".equals(app)) {
+                    boolean handlerAvailable = getPackageManager().queryIntentActivities(upiIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                            .stream().anyMatch(handler -> !getPackageName().equals(handler.activityInfo.packageName));
+                    if (!handlerAvailable) throw new IllegalStateException("No payment app is available on the gateway");
+                    upiIntent = Intent.createChooser(upiIntent, "Choose a payment app")
+                            .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[]{new ComponentName(this, MainActivity.class)});
+                } else {
+                    throw new IllegalArgumentException("Unknown payment app");
                 }
                 wakeScreenBriefly();
-                Intent upiIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
                 upiIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                String pkg = resolveUpiPackage(app);
-                if (pkg != null && isPackageInstalled(pkg)) upiIntent.setPackage(pkg);
                 startActivity(upiIntent);
                 BridgeStore.addLog("UPI relay (" + app + ")");
                 out.put("ok", true); return out;
             }
 
-            // �� Find alarm �������������������������������������������������
+            // ── Find alarm ─────────────────────────────────────────────────
             if ("POST".equals(method) && path.equals("/api/device/find")) {
                 boolean stop = req.optBoolean("stop", false);
                 if (stop) { stopFindAlarm(); BridgeStore.addLog("Find alarm stopped"); }
@@ -566,7 +683,7 @@ public class GatewayService extends Service {
                 out.put("ok", true); return out;
             }
 
-            // �� Telemetry ��������������������������������������������������
+            // ── Telemetry ──────────────────────────────────────────────────
             if ("GET".equals(method) && path.equals("/api/telemetry")) {
                 return readTelemetry();
             }
@@ -574,29 +691,22 @@ public class GatewayService extends Service {
             out.put("ok", false); out.put("error", "Unknown endpoint: " + path);
         } catch (Exception e) {
             try { out.put("ok", false); out.put("error", e.getMessage()); } catch (Exception ignored) {}
-            BridgeStore.addLog("Route error: " + e.getMessage());
+            BridgeStore.addLog("Route failed: " + e.getClass().getSimpleName());
         }
         return out;
     }
 
-    // �� State builders ��������������������������������������������������������
+    // ── State builders ────────────────────────────────────────────────────────
 
     private JSONObject buildFullState() {
-        JSONObject out = new JSONObject();
         try {
-            out.put("ok",           true);
+            JSONObject out = BridgeStore.snapshot(this);
             out.put("device",       android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
-            out.put("sessionEpoch", BridgeStore.getSessionEpoch());
-            out.put("callState",    BridgeStore.getCallState());
-            out.put("callerNumber", BridgeStore.getCallerNumber());
-            out.put("callTs",       BridgeStore.getCallTs());
-            out.put("sms",          BridgeStore.getSmsJson());
             out.put("callLogs",     readCallLogs());
             out.put("telemetry",    readTelemetry());
             out.put("sims",         getSimsJson());
-            out.put("speakerOn",    BridgeStore.getSpeakerOn(this));
-        } catch (Exception ignored) {}
-        return out;
+            return out;
+        } catch (org.json.JSONException failure) { throw new IllegalStateException("Could not serialize gateway state", failure); }
     }
 
     private JSONObject readTelemetry() {
@@ -677,49 +787,60 @@ public class GatewayService extends Service {
         return arr;
     }
 
-    // �� Helpers ���������������������������������������������������������������
+    // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private PhoneAccountHandle getPhoneAccountHandle(int simSlot) {
-        try {
-            SubscriptionManager sm = (SubscriptionManager) getSystemService(TELEPHONY_SUBSCRIPTION_SERVICE);
-            if (sm == null) return null;
-            List<SubscriptionInfo> subs = sm.getActiveSubscriptionInfoList();
-            if (subs == null) return null;
-            for (SubscriptionInfo sub : subs) {
-                if (sub.getSimSlotIndex() == simSlot) {
-                    TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
-                    if (tm == null) return null;
-                    for (PhoneAccountHandle h : tm.getCallCapablePhoneAccounts()) {
-                        // Match subscription id in component name or via TelecomManager
-                        if (h.getId().contains(String.valueOf(sub.getSubscriptionId()))) return h;
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
+    private PhoneAccountHandle getPhoneAccountHandle(TelecomManager telecom, SubscriptionInfo selected) {
+        TelephonyManager phone = getSystemService(TelephonyManager.class);
+        if (Build.VERSION.SDK_INT < 30 || phone == null) {
+            throw new IllegalStateException("Android cannot verify the selected calling SIM. Choose Default.");
+        }
+        PhoneAccountHandle match = null;
+        for (PhoneAccountHandle account : telecom.getCallCapablePhoneAccounts()) {
+            if (phone.getSubscriptionId(account) != selected.getSubscriptionId()) continue;
+            if (match != null) throw new IllegalStateException("More than one calling account matches the selected SIM");
+            match = account;
+        }
+        if (match == null) throw new IllegalStateException("The selected SIM cannot place calls");
+        return match;
+    }
+
+    private static int requestedSimSlot(JSONObject request) {
+        if (!request.has("simSlot")) return -1;
+        Object slot = request.opt("simSlot");
+        if (!(slot instanceof Integer) || (Integer) slot < -1) {
+            throw new IllegalArgumentException("Invalid SIM selection");
+        }
+        return (Integer) slot;
+    }
+
+    private SubscriptionInfo requireSubscription(int slot) {
+        SubscriptionManager manager = getSystemService(SubscriptionManager.class);
+        SubscriptionInfo subscription = manager == null ? null : manager.getActiveSubscriptionInfoForSimSlotIndex(slot);
+        if (subscription == null) throw new IllegalStateException("The selected SIM is no longer active");
+        return subscription;
+    }
+
+    private SubscriptionInfo requireDefaultSmsSubscription() {
+        SubscriptionManager manager = getSystemService(SubscriptionManager.class);
+        int id = SmsManager.getDefaultSmsSubscriptionId();
+        if (manager == null) throw new IllegalStateException("SMS is unavailable");
+        SubscriptionInfo subscription = id < 0 ? null : manager.getActiveSubscriptionInfo(id);
+        if (subscription == null) {
+            List<SubscriptionInfo> active = manager.getActiveSubscriptionInfoList();
+            if (active != null && active.size() == 1) subscription = active.get(0);
+        }
+        if (subscription == null) throw new IllegalStateException("Choose an active SMS SIM");
+        return subscription;
     }
 
     @SuppressWarnings("deprecation")
-    private SmsManager getSmsMgr(int simSlot) {
-        if (simSlot < 0) return SmsManager.getDefault();
-        try {
-            SubscriptionManager subMgr = (SubscriptionManager)
-                    getSystemService(TELEPHONY_SUBSCRIPTION_SERVICE);
-            if (subMgr != null) {
-                List<SubscriptionInfo> subs = subMgr.getActiveSubscriptionInfoList();
-                if (subs != null) {
-                    for (SubscriptionInfo sub : subs) {
-                        if (sub.getSimSlotIndex() == simSlot) {
-                            if (Build.VERSION.SDK_INT >= 31)
-                                return SmsManager.getSmsManagerForSubscriptionId(sub.getSubscriptionId());
-                            else
-                                return SmsManager.getSmsManagerForSubscriptionId(sub.getSubscriptionId());
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return SmsManager.getDefault();
+    private SmsManager smsManagerFor(int subscriptionId) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            SmsManager manager = getSystemService(SmsManager.class);
+            if (manager == null) throw new IllegalStateException("SMS is unavailable");
+            return manager.createForSubscriptionId(subscriptionId);
+        }
+        return SmsManager.getSmsManagerForSubscriptionId(subscriptionId);
     }
 
     private synchronized void triggerFindAlarm() {
@@ -771,16 +892,11 @@ public class GatewayService extends Service {
             case "phonepe": return "com.phonepe.app";
             case "paytm":   return "net.one97.paytm";
             case "bhim":    return "in.org.npci.upiapp";
-            case "cred":    return "com.cred.app";
+            case "cred":    return "com.dreamplug.androidapp";
             case "amazon":  return "com.amazon.mShop.android.shopping";
             case "whatsapp": return "com.whatsapp";
             default:        return null;
         }
-    }
-
-    private boolean isPackageInstalled(String pkg) {
-        try { getPackageManager().getPackageInfo(pkg, 0); return true; }
-        catch (Exception e) { return false; }
     }
 
     private void wakeScreenBriefly() {
@@ -822,22 +938,37 @@ public class GatewayService extends Service {
     public static String getLocalIpAddress() {
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            String hotspotOrWifi = "";
+            String private192 = "";
             String fallback = "";
             while (ifaces != null && ifaces.hasMoreElements()) {
                 NetworkInterface ni = ifaces.nextElement();
                 if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName() == null ? "" : ni.getName().toLowerCase(Locale.ROOT);
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")
+                        || name.startsWith("tun") || name.startsWith("dummy")) {
+                    continue;
+                }
+                boolean isLocalWifi = name.contains("swlan") || name.contains("ap")
+                        || name.contains("wlan") || name.contains("tether") || name.contains("rndis");
                 Enumeration<InetAddress> addrs = ni.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress addr = addrs.nextElement();
                     if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
                         String ip = addr.getHostAddress();
-                        if (ip != null && (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))) {
-                            if (ni.getName().contains("ap") || ni.getName().contains("wlan")) return ip;
+                        if (ip == null) continue;
+                        if (isLocalWifi && ip.startsWith("192.168.")) return ip;
+                        if (isLocalWifi && hotspotOrWifi.isEmpty()) hotspotOrWifi = ip;
+                        if (ip.startsWith("192.168.") && private192.isEmpty()) private192 = ip;
+                        if ((ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))
+                                && fallback.isEmpty()) {
                             fallback = ip;
                         }
                     }
                 }
             }
+            if (!hotspotOrWifi.isEmpty()) return hotspotOrWifi;
+            if (!private192.isEmpty()) return private192;
             return fallback;
         } catch (Exception e) { return ""; }
     }

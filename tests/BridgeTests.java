@@ -38,7 +38,7 @@ public class BridgeTests {
     }
 
     private static void testHttpFraming() throws Exception {
-        String text = "? caf�";
+        String text = "₹ café";
         byte[] body = text.getBytes(StandardCharsets.UTF_8);
         String wire = "POST /api/sms/send HTTP/1.1\r\nContent-Length: " + body.length + "\r\n\r\n" + text;
         java.io.DataInputStream input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(
@@ -300,56 +300,37 @@ public class BridgeTests {
     }
 
     private static void testUpiUriHelper() {
-        check(UpiUriHelper.isUpiUri("upi://pay?pa=a@b"), "lowercase upi://");
-        check(UpiUriHelper.isUpiUri("UPI://PAY?pa=a@b"), "uppercase UPI://");
-        check(UpiUriHelper.isUpiUri("Upi://mandate?pa=a@b"), "mixed case Upi://mandate");
-        check(!UpiUriHelper.isUpiUri("https://a.com"), "https not upi");
-        check(!UpiUriHelper.isUpiUri(null), "null not upi");
-
-        String sample = "upi://pay?pa=shop@okaxis&pn=Tea%20Shop&cu=INR";
-        checkEquals("shop@okaxis", UpiUriHelper.getParam(sample, "pa"), "getParam pa");
-        checkEquals("Tea Shop", UpiUriHelper.getParam(sample, "pn"), "getParam pn decoded");
-        checkEquals("", UpiUriHelper.getParam(sample, "am"), "getParam missing am");
-
-        String added = UpiUriHelper.setAmount(sample, "150");
-        check(added.startsWith("upi://pay?"), "setAmount preserves scheme/host");
-        check(added.contains("pa=shop@okaxis"), "setAmount preserves unmangled pa");
-        checkEquals("150", UpiUriHelper.getParam(added, "am"), "setAmount sets am=150");
-        checkEquals(Integer.valueOf(1), Integer.valueOf(countOccurrences(added, "am=")), "single am= when added");
-
-        String replacedZero = UpiUriHelper.setAmount("UPI://pay?pa=shop@okaxis&am=0&cu=INR", "250");
-        check(replacedZero.startsWith("upi://pay?"), "scheme normalized to lowercase upi://");
-        checkEquals("250", UpiUriHelper.getParam(replacedZero, "am"), "replaces am=0 with 250");
-        checkEquals("INR", UpiUriHelper.getParam(replacedZero, "cu"), "preserves cu=INR");
-        checkEquals(Integer.valueOf(1), Integer.valueOf(countOccurrences(replacedZero, "am=")), "single am= when replacing 0");
-
-        String replacedDup = UpiUriHelper.setAmount("upi://pay?pa=a@b&am=&am=10", "99.50");
-        checkEquals("99.50", UpiUriHelper.getParam(replacedDup, "am"), "replaces empty and duplicate am");
-        checkEquals(Integer.valueOf(1), Integer.valueOf(countOccurrences(replacedDup, "am=")), "deduplicates am=");
-
-        String cleared = UpiUriHelper.setAmount("upi://pay?pa=a@b&am=50&cu=INR", "");
-        checkEquals("", UpiUriHelper.getParam(cleared, "am"), "empty amount clears am=");
-        checkEquals("a@b", UpiUriHelper.getParam(cleared, "pa"), "cleared keeps pa");
-        checkEquals("INR", UpiUriHelper.getParam(cleared, "cu"), "cleared keeps cu");
-        checkEquals(Integer.valueOf(0), Integer.valueOf(countOccurrences(cleared, "am=")), "no am= when cleared");
-    }
-
-    private static int countOccurrences(String text, String sub) {
-        int count = 0;
-        int idx = 0;
-        while ((idx = text.indexOf(sub, idx)) >= 0) {
-            count++;
-            idx += sub.length();
+        checkEquals("upi://pay?pa=shop%40okaxis&pn=Tea%20Shop&am=150.25&cu=INR",
+                UpiUriHelper.validatePayment("UPI://PAY?PA=shop@okaxis&pn=Tea+Shop&am=150.25&cu=INR"),
+                "canonicalizes a valid payment without changing payee or amount");
+        checkEquals("upi://pay?pa=shop%40okaxis", UpiUriHelper.validatePayment("upi://pay?pa=shop@okaxis"),
+                "payment app can collect an omitted amount");
+        for (String invalid : new String[]{null, "upi://mandate?pa=a@b", "upi://pay?pn=NoPayee", "upi://pay?pa=a@b&am=0",
+                "upi://pay?pa=bad", "upi://pay?pa=a@b&am=10&AM=100", "upi://pay?pa=a@b&cu=USD", "upi://pay?pa=a@b&am=1.001"}) {
+            try {
+                UpiUriHelper.validatePayment(invalid);
+                check(false, "invalid payment accepted");
+            } catch (IllegalArgumentException expected) {
+                check(true, "invalid payment rejected");
+            }
         }
-        return count;
+        checkEquals("*21*+919876543210#", com.nisanth.simbridge.core.TelephonyCommands.forwardingCode(true, "+91 98765-43210"),
+                "forwarding preserves the valid destination");
+        checkEquals("#21#", com.nisanth.simbridge.core.TelephonyCommands.forwardingCode(false, ""), "explicit disable");
+        try {
+            com.nisanth.simbridge.core.TelephonyCommands.forwardingCode(true, "");
+            check(false, "missing enable destination was accepted");
+        } catch (IllegalArgumentException expected) {
+            check(true, "missing enable destination was rejected");
+        }
     }
 
     private static void testContactNormalizer() {
-        checkEquals("9876543210", ContactNormalizer.normalize("+91 98765 43210"), "+91 spaced");
-        checkEquals("9876543210", ContactNormalizer.normalize("09876543210"), "leading 0");
+        checkEquals("+919876543210", ContactNormalizer.normalize("+91 98765 43210"), "preserves country code");
+        checkEquals("09876543210", ContactNormalizer.normalize("09876543210"), "preserves leading 0");
         checkEquals("9876543210", ContactNormalizer.normalize("98765-43210"), "dashed 10-digit");
         checkEquals("9876543210", ContactNormalizer.normalize("(987) 654-3210"), "parenthesized");
-        checkEquals("9876543210", ContactNormalizer.normalize("00919876543210"), "0091 international");
+        checkEquals("00919876543210", ContactNormalizer.normalize("00919876543210"), "preserves international dial prefix");
         checkEquals("198", ContactNormalizer.normalize("198"), "short code 198");
         checkEquals("12345", ContactNormalizer.normalize(" 12-345 "), "short code with spaces/dash");
         checkEquals("", ContactNormalizer.normalize(null), "null input");

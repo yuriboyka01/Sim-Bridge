@@ -2,8 +2,6 @@ package com.nisanth.simbridge;
 
 import android.app.Activity;
 import android.app.NotificationManager;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Intent;
 import android.os.Bundle;
 import android.widget.Toast;
@@ -35,11 +33,7 @@ public class ClipboardTrampolineActivity extends Activity {
 
         if (otp != null && !otp.isEmpty()) {
             try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("SimBridge OTP", otp));
-                    Toast.makeText(this, "Copied: " + otp, Toast.LENGTH_SHORT).show();
-                }
+                if (SensitiveClipboard.copy(this, otp)) Toast.makeText(this, "OTP copied", Toast.LENGTH_SHORT).show();
             } catch (Exception ignored) {}
         }
 

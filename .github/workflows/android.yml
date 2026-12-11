@@ -16,23 +16,29 @@ jobs:
     timeout-minutes: 20
     outputs:
       release_tag: ${{ steps.version.outputs.release_tag }}
+      unsigned_sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v5
+          fetch-depth: 0
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
       - name: Read Android version
         id: version
         env:
           RELEASE_BUILD: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v') }}
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
         run: |
           if ($env:RELEASE_BUILD -ne 'true') { return }
+          if ($env:RELEASE_REF_PROTECTED -ne 'true') { throw 'Configure protection for the release branch or tag first.' }
+          git merge-base --is-ancestor $env:GITHUB_SHA refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release commit must be in main.' }
           [xml]$manifest = Get-Content -Raw ./AndroidManifest.xml
           $version = $manifest.DocumentElement.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid Android release version: $version" }
@@ -46,15 +52,43 @@ jobs:
           $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
           & $sdkManager 'platforms;android-36' 'build-tools;36.1.0'
           if ($LASTEXITCODE -ne 0) { throw "Android SDK package installation failed." }
-      - name: Test messaging UI
-        run: node --test tests/e2e/messages.test.mjs
-      - name: Build CI APK
-        if: steps.version.outputs.release_tag == ''
-        env:
-          SIMBRIDGE_KS_PASS: ci-build-only
-        run: ./build.ps1 -RunTests -Keystore (Join-Path $env:RUNNER_TEMP 'simbridge-ci.keystore')
-      - name: Build signed release APK
+      - name: Build and verify unsigned APK
+        id: package
+        run: |
+          ./build.ps1 -Unsigned
+          ./tests/e2e/e2e_verify.ps1 -SkipBuild -Unsigned
+          $hash = (Get-FileHash ./dist/SimBridge-unsigned.apk -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - name: Upload unsigned release input
         if: steps.version.outputs.release_tag != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: simbridge-unsigned
+          path: dist/SimBridge-unsigned.apk
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    if: needs.build.outputs.release_tag != ''
+    runs-on: windows-2025
+    timeout-minutes: 10
+    environment: release-signing
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: simbridge-unsigned
+      - name: Verify signing input and install Android build tools
+        env:
+          UNSIGNED_SHA256: ${{ needs.build.outputs.unsigned_sha256 }}
+        run: |
+          $actual = (Get-FileHash -LiteralPath SimBridge-unsigned.apk -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:UNSIGNED_SHA256 -notmatch '^[0-9a-f]{64}$' -or $actual -cne $env:UNSIGNED_SHA256) {
+            throw 'Unsigned APK digest did not match the verified build.'
+          }
+          $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+          & $sdkManager 'build-tools;36.1.0'
+          if ($LASTEXITCODE -ne 0) { throw 'Android signing tool installation failed.' }
+      - name: Sign verified APK
         env:
           SIMBRIDGE_KS_BASE64: ${{ secrets.SIMBRIDGE_KS_BASE64 }}
           SIMBRIDGE_KS_PASS: ${{ secrets.SIMBRIDGE_KS_PASS }}
@@ -66,24 +100,27 @@ jobs:
           try {
             [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:SIMBRIDGE_KS_BASE64))
             Remove-Item Env:SIMBRIDGE_KS_BASE64
-            ./build.ps1 -RunTests -Keystore $keystore -RequireExistingKeystore
-            $hash = (Get-FileHash ./dist/SimBridge.apk -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  SimBridge.apk`n" | Set-Content ./dist/SimBridge.apk.sha256 -Encoding ascii -NoNewline
+            $signer = Join-Path $env:ANDROID_HOME 'build-tools/36.1.0/apksigner.bat'
+            & $signer sign --ks $keystore --ks-key-alias simbridge --ks-pass env:SIMBRIDGE_KS_PASS --key-pass env:SIMBRIDGE_KS_PASS --out SimBridge.apk SimBridge-unsigned.apk
+            if ($LASTEXITCODE -ne 0) { throw 'APK signing failed.' }
+            & $signer verify --verbose SimBridge.apk
+            if ($LASTEXITCODE -ne 0) { throw 'APK signature verification failed.' }
+            $hash = (Get-FileHash -LiteralPath SimBridge.apk -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  SimBridge.apk`n" | Set-Content ./SimBridge.apk.sha256 -Encoding ascii -NoNewline
           } finally {
             Remove-Item -LiteralPath $keystore -Force -ErrorAction SilentlyContinue
           }
       - name: Upload signed release files
-        if: steps.version.outputs.release_tag != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: simbridge-release
           path: |
-            dist/SimBridge.apk
-            dist/SimBridge.apk.sha256
+            SimBridge.apk
+            SimBridge.apk.sha256
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build, sign]
     if: needs.build.outputs.release_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -93,7 +130,7 @@ jobs:
       group: simbridge-release-${{ needs.build.outputs.release_tag }}
       cancel-in-progress: false
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: simbridge-release
       - name: Publish APK on GitHub Releases

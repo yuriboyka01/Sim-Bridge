@@ -6,10 +6,10 @@ if (Test-Path $TestOutDir) { Remove-Item -Recurse -Force $TestOutDir }
 New-Item -ItemType Directory -Force -Path $TestOutDir | Out-Null
 
 $CoreFiles = Get-ChildItem -Recurse -Path "$Root\src\com\nisanth\simbridge\core" -Filter "*.java" | ForEach-Object { $_.FullName }
-$TestFiles = @("$Root\tests\BridgeTests.java") | Where-Object { Test-Path $_ }
+$TestFiles = @("$Root\tests\BridgeTests.java", "$Root\tests\e2e\ProtocolE2ETests.java") | Where-Object { Test-Path -LiteralPath $_ }
 $AllSources = @($CoreFiles) + @($TestFiles)
 
-if (-not $CoreFiles.Count -or -not $TestFiles.Count) {
+if (-not $CoreFiles.Count -or $TestFiles.Count -ne 2) {
     Write-Error "Missing core or test Java source files."
     exit 1
 }
@@ -21,12 +21,12 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-Write-Host "[TEST 2/2] Running BridgeTests..."
-& java -ea -cp $TestOutDir BridgeTests
-$rc = $LASTEXITCODE
-if ($rc -ne 0) {
-    Write-Error "BridgeTests failed with exit code $rc"
-    exit $rc
+Write-Host "[TEST 2/2] Running host core and protocol boundary tests..."
+foreach ($suite in @('BridgeTests', 'com.nisanth.simbridge.e2e.ProtocolE2ETests')) {
+    & java -ea -cp $TestOutDir $suite
+    if ($LASTEXITCODE -ne 0) {
+        throw "$suite failed with exit code $LASTEXITCODE"
+    }
 }
 
 Write-Host "ALL UNIT TESTS PASSED!"

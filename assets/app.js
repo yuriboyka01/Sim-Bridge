@@ -28,6 +28,8 @@ let smsThreadNumber = "";
 let missedOnly = false;
 let currentCallState = "IDLE";
 let currentCallerNum = "";
+let stateEpoch = "";
+let stateRevision = -1;
 
 // Async Native Bridge dispatcher
 const _pending = new Map();
@@ -46,6 +48,10 @@ window.__onNativeResult = function(reqId, result) {
 };
 
 function api(method, path, payload) {
+  return nativeRequest(reqId => Native.apiCallAsync(reqId, method, path, payload ? JSON.stringify(payload) : "{}"));
+}
+
+function nativeRequest(run, timeout = 6500) {
   return new Promise(resolve => {
     const reqId = "r" + (_reqSeq++);
     const timer = setTimeout(() => {
@@ -53,10 +59,10 @@ function api(method, path, payload) {
         _pending.delete(reqId);
         resolve({ ok: false, error: "Request timeout" });
       }
-    }, 6500);
+    }, timeout);
     _pending.set(reqId, { resolve, timer });
     try {
-      Native.apiCallAsync(reqId, method, path, payload ? JSON.stringify(payload) : "{}");
+      run(reqId);
     } catch (e) {
       _pending.delete(reqId);
       clearTimeout(timer);
@@ -72,21 +78,32 @@ window.onBridgeEvent = function(type, payloadStr) {
   catch (e) { return; }
   if (!obj) return;
 
+  if (["call", "sms", "sms_status", "speaker"].includes(type) && Number.isSafeInteger(obj.revision)) {
+    if (obj.sessionEpoch !== stateEpoch || obj.revision <= stateRevision) return;
+    stateRevision = obj.revision;
+  }
+
   if (type === "call") {
     renderCallBanner(obj.callState, obj.callerNumber);
   } else if (type === "sms") {
     cachedSms = [obj, ...cachedSms.filter(s => s.id !== obj.id)].slice(0, 100);
     renderSmsFiltered();
   } else if (type === "sms_status") {
-    cachedSms = cachedSms.map(s => s.id === obj.id ? { ...s, ...obj } : s);
+    if (cachedSms.some(s => s.id === obj.id)) cachedSms = cachedSms.map(s => s.id === obj.id ? { ...s, ...obj } : s);
     renderSmsFiltered();
   } else if (type === "telemetry") {
     updateTelemetryBar(obj);
+  } else if (type === "speaker") {
+    updateSpeaker(!!obj.speakerOn);
   } else if (type === "link") {
     updateTransportBadge(obj.state);
 
   } else if (type === "log") {
     if (cfg.mode === "gateway") updateGatewayLogs();
+  } else if (type === "gateway_status") {
+    if (cfg.mode === "gateway") updateGatewayStatusUi();
+  } else if (type === "pairing_status" && cfg.mode === "client") {
+    refreshPairingUi();
   } else if (type === "state") {
     applyFullState(obj, false);
   }
@@ -121,7 +138,7 @@ function clAlias() { return cfg.clientAlias || "F29"; }
 // ---- CONFIG ----
 function loadConfig() {
   try { cfg = JSON.parse(Native.getConfig()); }
-  catch (e) { cfg = { mode: "client", pin: "", gatewayIp: "192.168.43.1", upiApp: "gpay" }; }
+  catch (e) { cfg = { mode: "client", gatewayIp: "", upiApp: "gpay" }; }
 
   document.getElementById("btnModeClient").textContent = clAlias();
   document.getElementById("btnModeGateway").textContent = gwAlias();
@@ -135,15 +152,13 @@ function loadConfig() {
   highlightUpiChip(selectedUpiApp);
 
   document.getElementById("autoPushSwitch").classList.toggle("on", cfg.autoPushUpi !== false);
-  document.getElementById("autoCopyOtpSwitch").classList.toggle("on", cfg.autoCopyOtp !== false);
+  document.getElementById("autoCopyOtpSwitch").classList.toggle("on", cfg.autoCopyOtp === true);
   document.getElementById("autoBootGwSwitch").classList.toggle("on", cfg.autoBootGateway !== false);
   document.getElementById("autoBootClientSwitch").classList.toggle("on", !!cfg.autoBootClient);
   document.getElementById("confirmCallSwitch").classList.toggle("on", !!cfg.confirmBeforeCall);
   document.getElementById("clientDevName").textContent = cfg.deviceName || "";
 
-  const pairPill = document.getElementById("pairingStatusPill");
-  pairPill.textContent = cfg.hasPairingSecret ? "Paired" : "Unpaired";
-  pairPill.className = cfg.hasPairingSecret ? "pill ok" : "pill warn";
+  updatePairingPill();
 
   applyModeUi(cfg.mode || "client");
   updateGatewayStatusUi();
@@ -154,7 +169,7 @@ function loadConfig() {
   loadPinnedPayees();
   loadUpiHistory();
   setupDelegatedListeners();
-  if (cfg.pendingUpiUri) onIncomingUpi(cfg.pendingUpiUri);
+  if (cfg.pendingUpiUri) onIncomingUpi(cfg.pendingUpiUri, true);
 }
 
 function setupDelegatedListeners() {
@@ -275,7 +290,7 @@ function renderUpiHistory() {
     return `<div class="item" data-replay-uri="${esc(h.uri)}">
       <div style="min-width:0;">
         <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(h.pn)}</div>
-        <div class="mono" style="font-size:11px;color:var(--muted);">${t}${h.am ? " &middot; ?" + esc(h.am) : ""}</div>
+        <div class="mono" style="font-size:11px;color:var(--muted);">${t}${h.am ? " &middot; ₹" + esc(h.am) : ""}</div>
       </div>
       <span class="pill ok">Pay</span>
     </div>`;
@@ -293,7 +308,7 @@ function applyModeUi(mode) {
   document.getElementById("gatewayView").classList.toggle("hidden", isClient);
   if (!isClient) {
     document.getElementById("callBanner").classList.remove("show");
-    document.getElementById("telemetryBar").textContent = "Gateway Mode � SSE + HTTP :8765";
+    document.getElementById("telemetryBar").textContent = "Gateway Mode • HTTPS + SSE :8765";
     updateGatewayStatusUi();
   }
 }
@@ -368,7 +383,7 @@ function toggleAutoPush() {
 
 function toggleAutoCopyOtp() {
   haptic("light");
-  cfg.autoCopyOtp = !(cfg.autoCopyOtp !== false);
+  cfg.autoCopyOtp = cfg.autoCopyOtp !== true;
   document.getElementById("autoCopyOtpSwitch").classList.toggle("on", cfg.autoCopyOtp);
   saveAllConfig();
   toast(cfg.autoCopyOtp ? "Auto-Copy OTP: ON" : "Auto-Copy OTP: OFF");
@@ -399,7 +414,7 @@ function toggleConfirmCall() {
 
 function saveAllConfig() {
   const ip = document.getElementById("cfgIp").value.trim();
-  Native.saveConfig(cfg.mode, ip, "", selectedUpiApp, cfg.autoPushUpi !== false, cfg.autoCopyOtp !== false, cfg.autoBootGateway !== false);
+  Native.saveConfig(cfg.mode, ip, selectedUpiApp, cfg.autoPushUpi !== false, cfg.autoCopyOtp === true, cfg.autoBootGateway !== false);
 }
 
 function saveExtConfig() {
@@ -416,48 +431,47 @@ function saveExtConfig() {
   } catch (e) {}
 }
 
-function autoDetectIp() {
+async function autoDetectIp() {
   haptic("medium");
   toast("Scanning for " + gwAlias() + "...");
-  const reqId = "det" + (_reqSeq++);
-  _pending.set(reqId, {
-    timer: setTimeout(() => { _pending.delete(reqId); }, 4000),
-    resolve: res => {
-      if (res && res.ip) {
-        document.getElementById("cfgIp").value = res.ip;
-        saveAllConfig();
-        toast("Found " + res.ip);
-        pollState(true);
-      }
-    }
-  });
-  try { Native.detectGatewayAsync(reqId); }
-  catch (e) {
-    const ip = Native.detectGatewayIp();
-    document.getElementById("cfgIp").value = ip;
-    saveAllConfig();
-    toast("Found " + ip);
-    pollState(true);
-  }
+  const result = await nativeRequest(reqId => Native.detectGatewayAsync(reqId), 20000);
+  if (!result.ok || !result.ip) return toast(result.error || "Paired gateway not found");
+  document.getElementById("cfgIp").value = result.ip;
+  toast("Found paired gateway at " + result.ip);
+  pollState(false);
 }
 
-async function pairAndConnect(token) {
+function updatePairingPill() {
+  const pill = document.getElementById("pairingStatusPill");
+  pill.textContent = cfg.pairingPending ? "Activation pending" : (cfg.hasPairingSecret ? "Paired" : "Unpaired");
+  pill.className = cfg.hasPairingSecret && !cfg.pairingPending ? "pill ok" : "pill warn";
+  document.getElementById("discardPairing").classList.toggle("hidden", !cfg.pairingPending);
+}
+
+async function discardPendingPairing() {
+  if (!confirm("Discard pending pairing? If the gateway already switched keys, scan a fresh QR to reconnect.")) return;
+  const result = await nativeRequest(reqId => Native.discardEnrollmentAsync(reqId), 10000);
+  if (result.ok) refreshPairingUi();
+  else toast(result.error || "Could not discard pending pairing");
+}
+
+function refreshPairingUi() {
+  cfg = JSON.parse(Native.getConfig());
+  document.getElementById("cfgIp").value = cfg.gatewayIp || "";
+  updatePairingPill();
+}
+
+async function pairAndConnect(ip, pin, token) {
   haptic("medium");
-  saveAllConfig();
-  saveExtConfig();
-  const r = await api("POST", "/api/pair", { token });
-  if (r.ok && r.secret) {
-    // Store secret via reload or Native; wait - Gateway returns secret, Client needs to store it!
-    toast("Paired! Syncing...");
-    if (typeof Native.setPairingSecret === "function") Native.setPairingSecret(r.secret);
-    const pill = document.getElementById("pairingStatusPill");
-    pill.textContent = "Paired";
-    pill.className = "pill ok";
-    pollState(true);
-  } else {
-    toast("Pair failed: " + (r.error || "Check IP/PIN"));
-    pollState(false);
+  const result = await nativeRequest(reqId => Native.enrollGatewayAsync(reqId, ip, pin, token), 20000);
+  refreshPairingUi();
+  if ((result.ok || cfg.pairingPending) && !cfg.clientRunning) {
+    Native.startClientSync();
+    cfg.clientRunning = true;
+    updateClientSyncBtn();
   }
+  if (result.ok) pollState(true);
+  else toast(result.error || "Pairing failed");
 }
 
 function updateClientSyncBtn() {
@@ -503,22 +517,23 @@ async function setCallForward(enable) {
   const num = document.getElementById("fwdNumber").value.trim();
   if (enable && !num) return toast("Enter your main phone number first");
   const r = await api("POST", "/api/call/forward", { enable, number: num });
-  toast(r.ok ? ("Dialed " + (r.ussd || "forwarding code") + " on " + gwAlias()) : ("Error: " + r.error));
+  toast(r.ok ? ("Forwarding request submitted on " + gwAlias() + ". Check the carrier result there.") : ("Error: " + r.error));
 }
 
 // ---- GATEWAY UI + PAIRING QR ----
 function updateGatewayStatusUi() {
   try { cfg = JSON.parse(Native.getConfig()); } catch (e) {}
   const running = !!cfg.gatewayRunning;
+  const ready = !!cfg.gatewayReady;
   const ip = cfg.localIp || "No Wi-Fi/Hotspot";
   document.getElementById("gwLocalIp").textContent = ip + ":8765";
   const pill = document.getElementById("gwStatusPill");
-  pill.textContent = running ? "Live" : "Stopped";
-  pill.className = running ? "pill ok" : "pill warn";
+  pill.textContent = ready ? "Live" : (cfg.gatewayError || (running ? "Starting" : "Stopped"));
+  pill.className = ready ? "pill ok" : "pill warn";
   const btn = document.getElementById("btnGwToggle");
   btn.textContent = running ? "Stop Gateway Server" : "Start Gateway Server";
   btn.className = running ? "btn btn-red" : "btn btn-green";
-  if (cfg.mode === "gateway") document.getElementById("statusDot").classList.toggle("on", running);
+  if (cfg.mode === "gateway") document.getElementById("statusDot").classList.toggle("on", ready);
   setPermPill("pSms", "SMS", cfg.smsGranted);
   setPermPill("pPhone", "Phone", cfg.phoneGranted);
   setPermPill("pOverlay", "Overlay", cfg.overlayGranted);
@@ -534,9 +549,20 @@ function updateGatewayLogs() {
   } catch (e) {}
 }
 
-function renderGatewayPairingQr() {
-  const uri = Native.newEnrollment();
-  if (!uri) return toast("Start the gateway on Wi-Fi first");
+function renderGatewayPairingQr(retried) {
+  let uri = Native.newEnrollment();
+  if (!uri || uri.startsWith("ERR:")) {
+    if (!retried) {
+      Native.startGateway();
+      setTimeout(() => {
+        updateGatewayStatusUi();
+        renderGatewayPairingQr(true);
+      }, 800);
+      return;
+    }
+    const err = uri && uri.startsWith("ERR:") ? uri.slice(4) : "Start the gateway on Wi-Fi or Hotspot first";
+    return toast(err);
+  }
   document.getElementById("gwPairingText").textContent = "Scan within two minutes. Each code pairs once.";
   const box = document.getElementById("gwPairingQr");
   try {
@@ -549,7 +575,7 @@ function renderGatewayPairingQr() {
 function setPermPill(id, label, ok) {
   const el = document.getElementById(id);
   if (!el) return;
-  el.textContent = label + (ok ? " V" : " � Missing");
+  el.textContent = label + (ok ? " ✓" : " · Missing");
   el.className = ok ? "pill ok" : "pill warn";
 }
 
@@ -557,7 +583,7 @@ function toggleGateway() {
   haptic("medium");
   saveAllConfig();
   if (cfg.gatewayRunning) { Native.stopGateway(); toast("Gateway stopped"); }
-  else { Native.startGateway(); toast("Gateway v3.1 live on port 8765"); }
+  else { Native.startGateway(); toast("Starting gateway"); }
   setTimeout(updateGatewayStatusUi, 350);
 }
 
@@ -565,13 +591,16 @@ function toggleGateway() {
 function renderSimBars() {
   const dialBar = document.getElementById("simBarDial");
   const smsBar = document.getElementById("simBarSms");
-  if (!cachedSims || cachedSims.length <= 1) {
+  if (cachedSims.length <= 1 && selectedSimSlot === -1) {
     dialBar.classList.add("hidden");
     smsBar.classList.add("hidden");
     return;
   }
-  const html = cachedSims.map(s =>
-    `<button class="sim-pill${selectedSimSlot === s.slotIndex ? " active" : ""}" data-sim-slot="${Number(s.slotIndex)}">SIM ${Number(s.slotIndex) + 1} � ${esc(s.carrierName || s.displayName || "SIM")}</button>`
+  const auto = `<button class="sim-pill${selectedSimSlot === -1 ? " active" : ""}" data-sim-slot="-1">Default</button>`;
+  const missing = selectedSimSlot >= 0 && !cachedSims.some(sim => sim.slotIndex === selectedSimSlot)
+    ? `<span class="sim-pill">SIM ${selectedSimSlot + 1} unavailable</span>` : "";
+  const html = auto + missing + cachedSims.map(s =>
+    `<button class="sim-pill${selectedSimSlot === s.slotIndex ? " active" : ""}" data-sim-slot="${Number(s.slotIndex)}">SIM ${Number(s.slotIndex) + 1} • ${esc(s.carrierName || s.displayName || "SIM")}</button>`
   ).join("");
   dialBar.innerHTML = html;
   smsBar.innerHTML = html;
@@ -687,7 +716,7 @@ async function sendSms() {
       closeSmsCompose();
     }
     toast("SMS submitted to gateway");
-  } else if (r.error === "Request timeout") {
+  } else if (r.uncertain || r.error === "Request timeout") {
     toast("SMS status unknown. Sync messages before sending again.");
   } else {
     toast("SMS error: " + r.error);
@@ -702,18 +731,38 @@ function setUpiAmountParam(uri, amount) {
   return "upi://pay" + u.search;
 }
 
-window.onIncomingUpi = async function(uri) {
+window.onIncomingUpi = async function(uri, requireApproval = false) {
   haptic("medium");
-  currentPendingUpi = uri;
-  setMode("client");
-  showTab("Upi");
-  let pn = "UPI Merchant", am = "";
+  if (requireApproval && cfg.mode === "gateway") {
+    toast("Switch to client mode before opening payment links");
+    return;
+  }
+  let pn, pa, am;
   try {
     const u = new URL(uri);
-    if (u.protocol.toLowerCase() !== "upi:" || u.hostname.toLowerCase() !== "pay") return toast("Invalid UPI payment link");
-    pn = u.searchParams.get("pn") || u.searchParams.get("pa") || "UPI Merchant";
-    am = u.searchParams.get("am") || "";
+    if (u.protocol !== "upi:" || u.host.toLowerCase() !== "pay" || u.pathname || u.hash || u.username || u.password) {
+      return toast("Invalid UPI payment link");
+    }
+    const params = new URLSearchParams();
+    for (const [key, value] of u.searchParams) {
+      const normalized = key.toLowerCase();
+      if (params.has(normalized)) return toast("Duplicate UPI payment field");
+      params.set(normalized, value);
+    }
+    pa = params.get("pa") || "";
+    const displayName = params.get("pn");
+    pn = displayName && displayName !== pa ? `${displayName} (${pa})` : pa;
+    am = params.get("am") || "";
+    const currency = params.get("cu");
+    if (!/^[a-zA-Z0-9._+-]{1,100}@[a-zA-Z0-9.-]{1,64}$/.test(pa) ||
+        (am && !/^\d{1,9}(?:\.\d{1,2})?$/.test(am)) || (currency !== null && currency !== "INR")) {
+      return toast("Invalid UPI payee, amount, or currency");
+    }
+    uri = "upi://pay?" + params.toString();
   } catch (e) { return toast("Invalid UPI payment link"); }
+
+  currentPendingUpi = uri;
+  showTab("Upi");
 
   if (!am || Number(am) === 0) {
     openQrSheet(uri, pn);
@@ -722,23 +771,23 @@ window.onIncomingUpi = async function(uri) {
 
   document.getElementById("pendingUpiBox").classList.remove("hidden");
   document.getElementById("pendingUpiRaw").textContent = uri;
-  document.getElementById("pendingUpiMeta").textContent = pn + " � ?" + am;
+  document.getElementById("pendingUpiMeta").textContent = pn + " · ₹" + am;
 
-  if (cfg.autoPushUpi !== false) {
+  if (!requireApproval && cfg.autoPushUpi !== false) {
     const r = await api("POST", "/api/upi/pay", { uri, app: selectedUpiApp });
     if (r.ok) {
-      toast("Auto-pushed ?" + am + " to " + gwAlias() + " � Enter PIN");
+      toast("Auto-pushed ₹" + am + " to " + gwAlias() + " · Enter PIN");
       recordUpiHistory(uri, pn, am);
       clearPendingUpi();
     } else toast("Auto-push failed: " + r.error);
-  } else toast("UPI QR captured");
+  } else toast("Review the payment before pushing to the gateway");
 };
 
 function openQrSheet(uri, payeeName) {
   sheetBaseUri = uri;
   sheetAmount = "";
   document.getElementById("sheetPayee").textContent = payeeName || "UPI Merchant";
-  document.getElementById("sheetAmt").textContent = "?0";
+  document.getElementById("sheetAmt").textContent = "₹0";
   document.getElementById("qrSheet").classList.remove("hidden");
 }
 
@@ -753,7 +802,7 @@ function sheetKey(k) {
   if (k === "del") sheetAmount = sheetAmount.slice(0, -1);
   else if (k === ".") { if (!sheetAmount.includes(".")) sheetAmount += sheetAmount ? "." : "0."; }
   else if (sheetAmount.length < 9) sheetAmount += k;
-  document.getElementById("sheetAmt").textContent = "?" + (sheetAmount || "0");
+  document.getElementById("sheetAmt").textContent = "₹" + (sheetAmount || "0");
 }
 
 async function confirmQrSheetPush() {
@@ -764,7 +813,7 @@ async function confirmQrSheetPush() {
   if (r.ok) {
     const pn = document.getElementById("sheetPayee").textContent;
     recordUpiHistory(finalUri, pn, sheetAmount);
-    toast("Pushed" + (sheetAmount ? (" ?" + sheetAmount) : "") + " to " + gwAlias() + " � Enter PIN");
+    toast("Pushed" + (sheetAmount ? (" ₹" + sheetAmount) : "") + " to " + gwAlias() + " · Enter PIN");
     closeQrSheet();
   } else toast("Relay failed: " + r.error);
 }
@@ -772,11 +821,13 @@ async function confirmQrSheetPush() {
 async function pushPendingUpi() {
   haptic("heavy");
   if (!currentPendingUpi) return;
-  const r = await api("POST", "/api/upi/pay", { uri: currentPendingUpi, app: selectedUpiApp });
+  const uri = currentPendingUpi;
+  const payee = document.getElementById("pendingUpiMeta").textContent;
+  const r = await api("POST", "/api/upi/pay", { uri, app: selectedUpiApp });
   if (r.ok) {
-    recordUpiHistory(currentPendingUpi, document.getElementById("pendingUpiMeta").textContent, "");
-    toast("Opened on " + gwAlias() + " � Enter PIN");
-    clearPendingUpi();
+    recordUpiHistory(uri, payee, "");
+    toast("Opened on " + gwAlias() + " • Enter PIN");
+    if (currentPendingUpi === uri) clearPendingUpi();
   } else toast("Relay failed: " + r.error);
 }
 
@@ -800,7 +851,7 @@ async function pushManualUpi() {
   const r = await api("POST", "/api/upi/pay", { uri, app: selectedUpiApp });
   if (r.ok) {
     recordUpiHistory(uri, pn, am);
-    toast("Opened on " + gwAlias() + " � Enter PIN");
+    toast("Opened on " + gwAlias() + " • Enter PIN");
   } else toast("Error: " + r.error);
 }
 
@@ -866,7 +917,7 @@ function scanLoop() {
     const code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: "dontInvert" });
     if (code && code.data) {
       closeQrScanner();
-      handleScannedQr(code.data);
+      handleScannedQr(code.data, _scanPurpose);
       return;
     }
   }
@@ -884,45 +935,42 @@ window.onIncomingQrImage = function(dataUrl) {
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     if (typeof jsQR === "function") {
       const code = jsQR(imgData.data, imgData.width, imgData.height);
-      if (code && code.data) handleScannedQr(code.data);
+      if (code && code.data) handleScannedQr(code.data, "import");
       else toast("No QR code found in shared image");
     }
   };
   img.src = dataUrl;
 };
 
-function handleScannedQr(text) {
-  if (text.startsWith("simbridge://pair")) {
+function handleScannedQr(text, purpose) {
+  if (purpose === "pair" && text.startsWith("simbridge://join?")) {
     try {
-      const u = new URL(text.replace("simbridge://pair", "https://pair.local/"));
+      const u = new URL(text.replace("simbridge://join", "https://pair.local/"));
       const ip = u.searchParams.get("ip") || "";
       const pin = u.searchParams.get("t") || "";
       const key = u.searchParams.get("k") || "";
       if (!/^[A-Za-z0-9_-]{43}$/.test(key) || !/^[A-Za-z0-9_-]{22}$/.test(pin) || !/^[0-9.]{7,15}$/.test(ip)) return toast("Generate a fresh gateway QR");
-      Native.trustGateway(key);
-      if (ip) document.getElementById("cfgIp").value = ip;
-
       showTab("Setup");
-      pairAndConnect(pin);
+      pairAndConnect(ip, key, pin);
     } catch (e) { toast("Invalid pairing QR"); }
-  } else if (text.toLowerCase().startsWith("upi://")) {
-    onIncomingUpi(text);
+  } else if (purpose !== "pair" && text.toLowerCase().startsWith("upi://")) {
+    onIncomingUpi(text, purpose === "import");
   } else {
-    toast("QR: " + text.slice(0, 40));
+    toast(purpose === "pair" ? "Scan a gateway pairing QR" : "Scan a UPI payment QR");
   }
 }
 
 // ---- STATE & RENDERING ----
 function signalBars(lvl) {
   if (lvl < 0) return "";
-  return ["?", "?", "�", "?", "�"].slice(0, Math.max(1, Math.min(4, lvl))).join("");
+  return ["▁", "▂", "▄", "▆", "█"].slice(0, Math.max(1, Math.min(4, lvl))).join("");
 }
 
 function updateTelemetryBar(t) {
   const op = t.operator || "";
   const bars = signalBars(typeof t.signalLevel === "number" ? t.signalLevel : -1);
-  const batt = typeof t.battery === "number" && t.battery >= 0 ? (t.battery + "%" + (t.charging ? "?" : "")) : "";
-  document.getElementById("telemetryBar").textContent = [op, bars, batt].filter(Boolean).join(" � ") || "Connected";
+  const batt = typeof t.battery === "number" && t.battery >= 0 ? (t.battery + "%" + (t.charging ? "⚡" : "")) : "";
+  document.getElementById("telemetryBar").textContent = [op, bars, batt].filter(Boolean).join(" • ") || "Connected";
 }
 
 function updateTransportBadge(state) {
@@ -942,12 +990,17 @@ async function pollState(showToast) {
 
 function applyFullState(r, showToast) {
   const ok = !!(r && r.ok);
+  if (ok && Number.isSafeInteger(r.revision)) {
+    if (r.sessionEpoch === stateEpoch && r.revision < stateRevision) return;
+    stateEpoch = r.sessionEpoch;
+    stateRevision = r.revision;
+  }
   document.getElementById("statusDot").classList.toggle("on", ok);
   const st = document.getElementById("connStatusText");
   const tb = document.getElementById("telemetryBar");
   if (ok) {
     if (r.telemetry) updateTelemetryBar(r.telemetry);
-    st.textContent = "Connected � " + (r.device || gwAlias());
+    st.textContent = "Connected • " + (r.device || gwAlias());
     st.style.color = "#34D399";
     if (showToast) toast("Synced with " + (r.device || gwAlias()));
     if (typeof r.speakerOn === "boolean") updateSpeaker(r.speakerOn);
@@ -958,10 +1011,10 @@ function applyFullState(r, showToast) {
     renderSmsFiltered();
     renderCallLogsFiltered();
   } else {
-    tb.textContent = "Offline � Link " + gwAlias() + " in Setup";
-    st.textContent = "Offline � " + ((r && r.error) || "Check Gateway");
+    tb.textContent = "Offline • Link " + gwAlias() + " in Setup";
+    st.textContent = "Offline • " + ((r && r.error) || "Check Gateway");
     st.style.color = "#FB7185";
-    if (showToast) toast("Offline: " + ((r && r.error) || "Check IP/PIN"));
+    if (showToast) toast("Offline: " + ((r && r.error) || "Check pairing in Setup"));
   }
 }
 
@@ -972,7 +1025,7 @@ function renderCallBanner(state, num) {
   if (state === "RINGING" || state === "OFFHOOK") {
     b.classList.add("show");
     b.classList.toggle("ringing", state === "RINGING");
-    document.getElementById("callBannerState").textContent = state === "RINGING" ? "INCOMING JIO CALL" : "ACTIVE JIO CALL";
+    document.getElementById("callBannerState").textContent = state === "RINGING" ? "INCOMING CALL" : "ACTIVE CALL";
     document.getElementById("callBannerNum").textContent = num || "Unknown";
     document.getElementById("btnAnswer").classList.toggle("hidden", state !== "RINGING");
     document.getElementById("quickRejectRow").classList.toggle("hidden", state !== "RINGING");
@@ -1005,12 +1058,12 @@ function renderCallLogsFiltered() {
     return;
   }
   box.innerHTML = list.map(c => {
-    const icon = c.type === "OUT" ? "?" : (c.type === "MISSED" || c.type === "REJECTED" ? "?" : "?");
+    const icon = c.type === "OUT" ? "↗" : (c.type === "MISSED" || c.type === "REJECTED" ? "✕" : "↙");
     const cls = c.type === "MISSED" || c.type === "REJECTED" ? "missed" : (c.type === "IN" ? "in" : "");
     const t = displayTime(c.date);
     const d = fmtDur(c.duration);
     const title = c.name ? esc(c.name) : esc(c.number);
-    const sub = [c.name ? esc(c.number) : "", t, d].filter(Boolean).join(" � ");
+    const sub = [c.name ? esc(c.number) : "", t, d].filter(Boolean).join(" • ");
     return `<div class="item" data-dial="${esc(c.number)}">
       <div style="display:flex;align-items:center;gap:12px;min-width:0;">
         <div class="avatar ${cls}">${icon}</div>
@@ -1050,7 +1103,7 @@ function renderSmsFiltered() {
     const t = displayTime(m.ts);
     const dirCls = m.direction === "out" ? "out" : "in";
     const statusBadge = m.direction === "out"
-      ? `<span class="sms-status ${esc(m.status)}">${m.status === "sent" ? "Sent" : (m.status === "failed" ? "Failed" : "Sending")}</span>`
+      ? `<span class="sms-status ${esc(m.status)}">${m.status === "sent" ? "Sent" : m.status === "failed" ? "Failed" : m.status === "unknown" ? "Unknown" : "Sending"}</span>`
       : "";
     const txnHtml = m.txnBadge ? `<span class="txn-badge">${esc(m.txnBadge)}</span>` : "";
     const address = esc(m.from);
@@ -1220,8 +1273,8 @@ function makeQrSvg(text, size) {
 function bindControls() {
   const actions = {
     addDigit, answerCall, autoDetectIp, clearPendingUpi, closeQrScanner,
-    closeQrSheet, confirmQrSheetPush, delDigit, dialNow, endCall,
-    findM02, openQrScanner, pairAndConnect, pickContact, pickContactForSms,
+    closeQrSheet, confirmQrSheetPush, delDigit, dialNow, discardPendingPairing, endCall,
+    findM02, openQrScanner, pickContact, pickContactForSms,
     pickUpiApp, pinCurrentPayee, pollState, pushManualUpi, pushPendingUpi,
     renderGatewayPairingQr, refreshBtDevices, rejectWithSms, renderCallLogsFiltered, renderSmsFiltered, saveAllConfig,
     saveExtConfig, sendSms, setCallForward, setCallSub, setMode,
@@ -1256,6 +1309,14 @@ function bindControls() {
     });
   }
 }
+
+window.onPermissionsUpdated = function() {
+  try { cfg = JSON.parse(Native.getConfig()); } catch (e) {}
+  updateGatewayStatusUi();
+  updateClientPermPills();
+  refreshBtDevices();
+  loadContactsCache();
+};
 
 // ---- BOOTSTRAP ----
 bindControls();

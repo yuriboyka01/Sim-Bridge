@@ -6,8 +6,6 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.RouteInfo;
-import android.os.Build;
-import org.json.JSONObject;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -68,10 +66,8 @@ public class DiscoveryHelper {
             DatagramPacket pkt = new DatagramPacket(buf, buf.length);
             ds.receive(pkt);
             String msg = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8);
-            if (msg.startsWith(PREFIX)) {
-                String[] parts = msg.split("\\|");
-                if (parts.length >= 2 && !parts[1].isEmpty()) return parts[1];
-            }
+            String[] parts = msg.split("\\|", 4);
+            if (parts.length >= 3 && msg.startsWith(PREFIX) && isIpv4(parts[1])) return parts[1];
         } catch (Exception ignored) {}
         return null;
     }
@@ -105,20 +101,22 @@ public class DiscoveryHelper {
         return null;
     }
 
-    /** Parse a SIMBRIDGE beacon message; returns JSON {ip, port, model} or null. */
-    public static JSONObject parseBeacon(String msg) {
-        if (msg == null || !msg.startsWith(PREFIX)) return null;
-        try {
-            String[] parts = msg.split("\\|");
-            if (parts.length < 3) return null;
-            JSONObject o = new JSONObject();
-            o.put("ip",    parts[1]);
-            o.put("port",  Integer.parseInt(parts[2]));
-            o.put("model", parts.length >= 4 ? parts[3] : "");
-            return o;
-        } catch (Exception e) {
-            return null;
+    static boolean isIpv4(String ip) {
+        if (ip == null || !ip.matches("(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}")) return false;
+        for (String part : ip.split("\\.")) {
+            if (Integer.parseInt(part) > 255) return false;
         }
+        return !ip.startsWith("0.") && !ip.startsWith("127.") && Integer.parseInt(ip.substring(0, ip.indexOf('.'))) < 224;
+    }
+
+    static String verifiedAddress(Context context, BridgeStore.Peer peer) {
+        if (!peer.isPaired()) return null;
+        String beacon = receiveBeacon(GatewayService.UDP_PORT, 1800);
+        String route = getGatewayIpFromNetwork(context);
+        for (String candidate : new java.util.LinkedHashSet<>(java.util.Arrays.asList(beacon, route, peer.ip))) {
+            if (isIpv4(candidate) && GatewayRpc.probe(candidate, peer.pin)) return candidate;
+        }
+        return null;
     }
 
     public interface IpSupplier {

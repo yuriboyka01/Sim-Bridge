@@ -3,117 +3,55 @@ package com.nisanth.simbridge.core;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.HashSet;
+import java.util.Set;
 
-/**
- * Pure-Java UPI deep-link parser and query-parameter updater.
- */
+/** Validates and canonicalizes payment links before Android dispatch. */
 public final class UpiUriHelper {
 
     private UpiUriHelper() {
     }
 
-    public static boolean isUpiUri(String uri) {
-        return uri != null && uri.trim().toLowerCase(Locale.ROOT).startsWith("upi://");
-    }
-
-    public static String getParam(String uri, String key) {
-        if (uri == null || key == null || key.isEmpty()) {
-            return "";
+    public static String validatePayment(String value) {
+        if (value == null || value.length() > 4096) throw new IllegalArgumentException("Invalid UPI payment link");
+        URI uri;
+        try {
+            uri = new URI(value.trim());
+        } catch (URISyntaxException malformed) {
+            throw new IllegalArgumentException("Invalid UPI payment link");
         }
-        String trimmed = uri.trim();
-        int hashIdx = trimmed.indexOf('#');
-        String beforeHash = (hashIdx >= 0) ? trimmed.substring(0, hashIdx) : trimmed;
-        int qIdx = beforeHash.indexOf('?');
-        if (qIdx < 0 || qIdx + 1 >= beforeHash.length()) {
-            return "";
+        if (!"upi".equalsIgnoreCase(uri.getScheme()) || !"pay".equalsIgnoreCase(uri.getRawAuthority())
+                || !"".equals(uri.getRawPath()) || uri.getRawFragment() != null || uri.getRawQuery() == null) {
+            throw new IllegalArgumentException("Invalid UPI payment link");
         }
-
-        String query = beforeHash.substring(qIdx + 1);
-        String[] parts = query.split("&");
-        for (int i = 0; i < parts.length; i++) {
-            String part = parts[i];
-            if (part.isEmpty()) {
-                continue;
+        Set<String> seen = new HashSet<>();
+        List<String> fields = new ArrayList<>();
+        for (String pair : uri.getRawQuery().split("&", -1)) {
+            int equals = pair.indexOf('=');
+            if (equals < 1) throw new IllegalArgumentException("Invalid UPI payment fields");
+            String key = urlDecodeUtf8(pair.substring(0, equals)).toLowerCase(Locale.ROOT);
+            String field = urlDecodeUtf8(pair.substring(equals + 1));
+            if (!key.matches("[a-z][a-z0-9_]{0,31}") || !seen.add(key) || field.length() > 1024
+                    || field.codePoints().anyMatch(c -> Character.isISOControl(c) || c == 0xfffd)) {
+                throw new IllegalArgumentException("Invalid or duplicate UPI payment fields");
             }
-            int eqIdx = part.indexOf('=');
-            String rawKey = (eqIdx >= 0) ? part.substring(0, eqIdx) : part;
-            String decodedKey = urlDecodeUtf8(rawKey);
-            if (decodedKey.equals(key)) {
-                if (eqIdx < 0 || eqIdx + 1 >= part.length()) {
-                    return "";
-                }
-                return urlDecodeUtf8(part.substring(eqIdx + 1));
+            if ("pa".equals(key) && !field.matches("[a-zA-Z0-9._+-]{1,100}@[a-zA-Z0-9.-]{1,64}")) {
+                throw new IllegalArgumentException("Invalid UPI payee address");
             }
-        }
-        return "";
-    }
-
-    public static String setAmount(String uri, String amount) {
-        if (uri == null) {
-            return "";
-        }
-        String trimmed = uri.trim();
-        if (!isUpiUri(trimmed)) {
-            return trimmed;
-        }
-
-        int hashIdx = trimmed.indexOf('#');
-        String beforeHash = (hashIdx >= 0) ? trimmed.substring(0, hashIdx) : trimmed;
-        String fragment = (hashIdx >= 0) ? trimmed.substring(hashIdx) : "";
-
-        String normalized = "upi://" + beforeHash.substring(6);
-        int qIdx = normalized.indexOf('?');
-        String base = (qIdx >= 0) ? normalized.substring(0, qIdx) : normalized;
-        String query = (qIdx >= 0 && qIdx + 1 < normalized.length()) ? normalized.substring(qIdx + 1) : "";
-
-        String cleanAmount = (amount == null) ? "" : amount.trim();
-        boolean hasNewAmount = !cleanAmount.isEmpty();
-        String encodedAmountParam = hasNewAmount ? ("am=" + urlEncodeUtf8(cleanAmount)) : null;
-
-        List<String> outParams = new ArrayList<String>();
-        boolean replacedAmount = false;
-
-        if (!query.isEmpty()) {
-            String[] parts = query.split("&");
-            for (int i = 0; i < parts.length; i++) {
-                String part = parts[i];
-                if (part.isEmpty()) {
-                    continue;
-                }
-                int eqIdx = part.indexOf('=');
-                String rawKey = (eqIdx >= 0) ? part.substring(0, eqIdx) : part;
-                String decodedKey = urlDecodeUtf8(rawKey);
-                if ("am".equals(decodedKey)) {
-                    if (hasNewAmount && !replacedAmount) {
-                        outParams.add(encodedAmountParam);
-                        replacedAmount = true;
-                    }
-                } else {
-                    outParams.add(part);
-                }
+            if ("am".equals(key) && (!field.matches("[0-9]{1,9}(\\.[0-9]{1,2})?")
+                    || new java.math.BigDecimal(field).signum() <= 0)) {
+                throw new IllegalArgumentException("Enter a positive UPI amount with at most two decimal places");
             }
+            if ("cu".equals(key) && !"INR".equals(field)) throw new IllegalArgumentException("Unsupported UPI currency");
+            fields.add(key + "=" + urlEncodeUtf8(field));
         }
-
-        if (hasNewAmount && !replacedAmount) {
-            outParams.add(encodedAmountParam);
-        }
-
-        if (outParams.isEmpty()) {
-            return base + fragment;
-        }
-
-        StringBuilder sb = new StringBuilder(base).append('?');
-        for (int i = 0; i < outParams.size(); i++) {
-            if (i > 0) {
-                sb.append('&');
-            }
-            sb.append(outParams.get(i));
-        }
-        sb.append(fragment);
-        return sb.toString();
+        if (!seen.contains("pa")) throw new IllegalArgumentException("Enter the UPI payee address");
+        return "upi://pay?" + String.join("&", fields);
     }
 
     private static String urlDecodeUtf8(String value) {
@@ -121,8 +59,6 @@ public final class UpiUriHelper {
             return URLDecoder.decode(value, "UTF-8");
         } catch (UnsupportedEncodingException e) {
             throw new IllegalStateException("UTF-8 unsupported", e);
-        } catch (IllegalArgumentException e) {
-            return value;
         }
     }
 

@@ -117,7 +117,7 @@ public class OtpExtractor {
         String cleaned = PAT_HELPLINE.matcher(body).replaceAll("HELPLINE");
         cleaned = PAT_MASKED.matcher(cleaned).replaceAll("MASKED");
         cleaned = PAT_CURRENCY_NUM.matcher(cleaned).replaceAll("AMOUNT");
-        cleaned = PAT_TXN_REF.matcher(cleaned).replaceAll(m -> m.group().replaceAll("\\d", "X"));
+        cleaned = maskDigitsInMatches(PAT_TXN_REF, cleaned);
 
         // Check G-591820 style prefixed OTPs after noise stripping
         Matcher pm = PAT_PREFIX_OTP.matcher(cleaned);
@@ -184,6 +184,16 @@ public class OtpExtractor {
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
+
+    private static String maskDigitsInMatches(Pattern pattern, String input) {
+        Matcher m = pattern.matcher(input);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            m.appendReplacement(sb, Matcher.quoteReplacement(m.group().replaceAll("\\d", "X")));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
 
     private static String findTxnAmount(String text, boolean isDebit, boolean isCredit) {
         List<String> amounts = new ArrayList<>();

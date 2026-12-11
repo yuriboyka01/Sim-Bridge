@@ -1,25 +1,16 @@
 package com.nisanth.simbridge.core;
 
 /**
- * Pure-Java phone number normalizer for canonical contact matching across country codes and formatting.
+ * Removes phone-number formatting while preserving carrier routing information.
  */
 public final class ContactNormalizer {
 
     private ContactNormalizer() {
     }
 
-    /**
-     * Strips all non-digit characters. Returns the trailing 10 digits when at least 10 digits exist,
-     * or the cleaned digits/short code when fewer than 10 digits are present.
-     */
     public static String normalize(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        String digits = raw.replaceAll("[^0-9]", "");
-        if (digits.length() >= 10) {
-            return digits.substring(digits.length() - 10);
-        }
-        return digits;
+        if (raw == null || raw.length() > 64) return "";
+        String compact = raw.replaceAll("[\\s().-]", "");
+        return compact.matches("\\+?[0-9]{1,15}") ? compact : "";
     }
 }

@@ -7,12 +7,6 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.widget.Toast;
-import com.nisanth.simbridge.core.HmacAuth;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.util.UUID;
 
 public class CallActionReceiver extends BroadcastReceiver {
     public static final String ACTION_ANSWER    = "com.nisanth.simbridge.ACTION_ANSWER";
@@ -25,14 +19,27 @@ public class CallActionReceiver extends BroadcastReceiver {
         final String action = intent.getAction();
 
         if (ACTION_CALL_BACK.equals(action)) {
-            // Local call-back (dial from client phone)
             String number = intent.getStringExtra("number");
-            if (number != null && !number.isEmpty()) {
-                Intent callIntent = new Intent(Intent.ACTION_CALL,
-                        android.net.Uri.parse("tel:" + android.net.Uri.encode(number)));
-                callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { context.startActivity(callIntent); } catch (Exception ignored) {}
-            }
+            if (number == null || number.isEmpty()) return;
+            NotificationManager nmCb = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nmCb != null) nmCb.cancel(202);
+            final PendingResult prCb = goAsync();
+            new Thread(() -> {
+                boolean ok = false;
+                try {
+                    String payload = new org.json.JSONObject()
+                            .put("number", number)
+                            .put("simSlot", BridgeStore.getDefaultSimSlot(context))
+                            .toString();
+                    String response = GatewayRpc.call(context, "POST", "/api/call/dial", payload);
+                    ok = new org.json.JSONObject(response).optBoolean("ok");
+                } catch (Exception ignored) {}
+                final String msg = ok ? ("Dialing " + number + " on " + BridgeStore.getGatewayAlias(context))
+                        : ("Could not reach " + BridgeStore.getGatewayAlias(context));
+                new Handler(Looper.getMainLooper()).post(() ->
+                        Toast.makeText(context.getApplicationContext(), msg, Toast.LENGTH_SHORT).show());
+                prCb.finish();
+            }).start();
             return;
         }
 
@@ -54,8 +61,7 @@ public class CallActionReceiver extends BroadcastReceiver {
         new Thread(() -> {
             boolean ok = false;
             try {
-                String response = GatewayRpc.call(context, "POST", path, "{}", BridgeStore.getGatewayIp(context),
-                        BridgeStore.getPairingSecret(context));
+                String response = GatewayRpc.call(context, "POST", path, "{}");
                 ok = new org.json.JSONObject(response).optBoolean("ok");
             } catch (Exception ignored) {}
             final String msg = ok ? label : "Could not reach " + BridgeStore.getGatewayAlias(context);
